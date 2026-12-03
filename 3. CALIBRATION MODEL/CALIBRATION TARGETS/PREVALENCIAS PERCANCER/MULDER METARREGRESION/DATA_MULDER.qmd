@@ -165,4 +165,5 @@ for (nm in names(prev_targets_mr)) {
 
  
 saveRDS(prev_targets_mr, "prev_targets_mulder.rds") 
+readRDS("prev_targets_mulder.rds")
 ```

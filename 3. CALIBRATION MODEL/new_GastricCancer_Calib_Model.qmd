@@ -1,0 +1,3360 @@
+---
+title: "GastricCancer_Calib_Model"
+author: "CFP. Biostatician, M.Sc.; Adapted from DARTH workgroup"
+format:
+  html:
+   embed-resources: true   # add to html file tables and figures
+editor: visual
+bibliography: packages.bib # bibliography file with the packages used in this analysis
+nocite: '@*'               # add bibliography in the last title, and no in the text (@ format)
+---
+
+# Session things
+
+```{r}
+#| label: clean session
+#| include: false
+#| eval: true
+
+rm(list = ls()); gc()
+```
+
+The following CRAN libraries were used to conduct the statistical analysis and generate the summary tables and figures for this manuscript. See the references at the end.
+
+```{r}
+#| eval: true
+#| label: libraries
+
+
+# calibration functionality
+library(lhs)
+
+# visualization
+library(ggplot2)
+library(plotrix)
+library(psych)
+library(scatterplot3d)
+library(IMIS)
+library(dplyr)
+library(matrixStats)
+library(GGally)
+library(tidyverse)
+library(readxl)
+```
+
+# Load traget data
+
+```{r}
+#| eval: true
+#| label: load target data
+
+
+# tasa de incidencia estandarizada, por pob ASR a partir de estimaciones - P Zitko
+rate <- readRDS("INCIDENCIA_OBSERVADA/serie_CG_estimacion_asr.rds") 
+incidence_target <-  rate %>% 
+  filter(Ano %in% 2022) %>% 
+  select(ASR_determinista,
+       ASR_LI95,
+       ASR_LS95,
+       ASR_sd)
+
+#######################################
+
+# incidencia por grupo etario CG - P Zitko. Incluye IC95% empírico
+rate_age <- readRDS("INCIDENCIA_OBSERVADA/CG_estimacion_edad.rds")
+
+#######################################
+
+# proporcion de casos de CG por estadios - RHC
+stages_target <- readRDS("CANCERES_HOSPITALARIOS/prev_calib_target.rds")
+
+## renombrar estadios
+stages_target <- stages_target %>% 
+  mutate(estadio = forcats::fct_recode(n_ESTADIO,
+                              "1clinical"   = "I",
+                              "2clinical"   = "II",
+                              "3clinical"   = "III",
+                              "4clinical"   = "IV"))
+
+#######################################
+
+# Prevalencia pre-cáncer states, a partir de tasa de incidencia estandariza pob ASR - metarregresión
+pre_cancer_prev_target <- readRDS("PREVALENCES_PRECANCER/ESTIMACIÓN_METAREGRESIÓN/prev_targets_mulder.rds") 
+
+
+#######################################
+
+# Prevalencia pre-cáncer states, by hpylori state
+# hpylori_prev_target <- readRDS("PREVALENCES_PRECANCER/DESCOMPOSICION_PREVALENCIA/prev_helicobacter.rds")
+hpylori_prev_target <- readRDS("PREVALENCES_PRECANCER/DESCOMPOSICION_PREVALENCIA/prev_helicobacter_mulder.rds")
+
+#######################################
+
+## for binomial distribution
+# n_patients <- 290410
+# n_studies  <- 116
+# n_size = round(n_patients/n_studies, 0)
+```
+
+## Target for calibration
+
+```{r}
+#| eval: true
+#| label: carga de targets
+
+## crear lista de targets de calibración 
+lst_targets <- list()
+
+
+# DESCRIPTIVO 1: incidencia general de cáncer gástrico 2022 - Zitko
+lst_targets$incidencia <- list(value = as.numeric(incidence_target$ASR_determinista),
+                               sd    = as.numeric(incidence_target$ASR_sd),
+                               ic_lb = as.numeric(incidence_target$ASR_LI95),
+                               ic_ub = as.numeric(incidence_target$ASR_LS95))
+
+                
+# TARGET 2: incidencia (Vector de 6 tramos etarios) - Zitko. 
+lst_targets$incidencia_edad <-list(grupo = rate_age$GrupoEdad,
+                                   value = rate_age$Incidencia,
+                                  # Construccion de sd a partir de IC95%
+                                   sd    = (rate_age$IC_Upper - rate_age$IC_Lower) / (2*1.96),
+                                   ic_lb = rate_age$IC_Lower,
+                                   ic_ub = rate_age$IC_Upper
+                                   )
+
+
+# TARGET 3: Estadios de Cáncer (Conteos para Multinomial) - RHC + Bellolio
+total_obs     <- sum(stages_target$Frecuencia)  # n total casos 
+n_eff         <- 485  # n de sujetos Bellolio  (485)
+factor_escala <- n_eff / total_obs
+
+lst_targets$PropSick_estadio1 <- list(conteo = round(stages_target$Frecuencia[stages_target$estadio == "1clinical"] * factor_escala))
+lst_targets$PropSick_estadio2 <- list(conteo = round(stages_target$Frecuencia[stages_target$estadio == "2clinical"] * factor_escala))
+lst_targets$PropSick_estadio3 <- list(conteo = round(stages_target$Frecuencia[stages_target$estadio == "3clinical"] * factor_escala))
+lst_targets$PropSick_estadio4 <- list(conteo = round(stages_target$Frecuencia[stages_target$estadio == "4clinical"] * factor_escala))
+
+
+# TARGET 4: Prevalencias Preneoplásicas: Gastritis (Binomial, por tramo etario) - Bellolio
+lst_targets$PrevNG_combined <- list(conteo = c(110, 87,  75,  56),      ## casos olga 0 tramo etario
+                                    size   = c(121, 125, 125, 114))     ## pacientes por tramo etario
+
+
+# TARGET 5: Prevalencias Preneoplásicas: Atrofia, metaplasia, displasia - a partir de output de Metarregresion, Mulder 2024
+lst_targets$PrevI_combined <- list(
+  logit_pred = pre_cancer_prev_target$PrevI_combined$logit_pred,
+  sd_logit   = pre_cancer_prev_target$PrevI_combined$sd_logit
+)
+
+lst_targets$PrevD_combined <- list(
+  logit_pred = pre_cancer_prev_target$PrevD_combined$logit_pred,
+  sd_logit   = pre_cancer_prev_target$PrevD_combined$sd_logit
+)
+
+lst_targets$PrevAtr_combined <- list(
+  logit_pred = pre_cancer_prev_target$PrevAtr_combined$logit_pred,
+  sd_logit   = pre_cancer_prev_target$PrevAtr_combined$sd_logit
+)
+
+lst_targets$PrevA_hpp <- list(
+  logit_pred = hpylori_prev_target$PrevA_hpp$logit_pred,
+  sd_logit   = hpylori_prev_target$PrevA_hpp$sd_logit
+)
+
+lst_targets$PrevA_hpn <- list(
+  logit_pred = hpylori_prev_target$PrevA_hpn$logit_pred,
+  sd_logit   = hpylori_prev_target$PrevA_hpn$sd_logit
+)
+
+## recordr que es un mismo target (atrofia) pero descompuesto
+lst_targets$PrevA_hpp$sd_logit <- lst_targets$PrevA_hpp$sd_logit * sqrt(2)
+lst_targets$PrevA_hpn$sd_logit <- lst_targets$PrevA_hpn$sd_logit * sqrt(2)
+
+str(lst_targets) ## verifciacion de targets de calibracion!!!
+```
+
+## Plot tragets
+
+```{r}
+#| label:  1. Gastric Cancer Incidence by age group
+plot_rate_age <- ggplot(data = rate_age,
+                        aes(
+                          y = Incidencia,
+                          x = GrupoEdad,
+                          group = 1)) +
+  geom_point() +
+  geom_line() +
+  geom_errorbar(aes(
+    ymin = IC_Lower,
+    ymax = IC_Upper,
+    width = 0.2
+  )) +
+  theme_minimal() +
+  labs(
+    y       = "Incidence rate x 100000 habs",
+    x       = "Age group",
+    caption = "Data collected from P Zitko GC incidence estimations for Chile",
+    title   = "Gastric Cancer Incidence Rate for age group, 2022" 
+  )
+
+plot_rate_age
+
+# ggsave(filename = "inc_tramos_target.png", plot = get_last_plot())
+
+
+####################################################
+```
+
+```{r}
+#|label:  2. Gastric Cancer Incidence by stage
+
+
+plot_prev_stage <- ggplot(data = stages_target,
+                        aes(
+                          y = Prevalencia,
+                          x = n_ESTADIO)) +
+  geom_col() +
+  theme_minimal() +
+  labs(
+    y       = "Prevalence at diagnosis x 100000 habs",
+    x       = "Gastric Cancer Satge",
+    caption = "Data collected from Hospital Cancer Registry",
+    title   = "Gastric Cancer Prevalence per Disease Stage" 
+  )
+
+plot_prev_stage
+
+# ggsave(filename = "prev_estadios_target.png", plot = get_last_plot())
+
+
+#######################################################
+```
+
+```{r}
+#| label:  3. Pre-neoplasic incidence
+
+df_targets_prev <- do.call(rbind, lapply(names(pre_cancer_prev_target), function(nm) {
+  x <- pre_cancer_prev_target[[nm]]
+  data.frame(
+    indicador = nm,
+    prev      = x$prev,
+    ic_lb     = x$ic_lb,
+    ic_ub     = x$ic_ub,
+    fuente    = x$fuente
+  )
+}))
+
+
+## etiquetas legibles y orden de la cascada de progresión
+df_targets_prev$estado <- factor(
+  df_targets_prev$indicador,
+  levels = c("PrevAtr_combined", "PrevI_combined", "PrevD_combined"),
+  labels = c("Atrophy", "Intestinal metaplasia", "Dysplasia")
+)
+
+plot_prev_precancer <- ggplot(data = df_targets_prev,
+                              aes(
+                                y = prev,
+                                x = estado)) +
+  geom_point() +
+  geom_errorbar(aes(
+    ymin = ic_lb,
+    ymax = ic_ub),
+    width = 0.2) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+
+  theme_minimal() +
+  labs(
+    y       = "Prevalence (95% CI)",
+    x       = "Precancerous stage",
+    caption = "Data estimated from Mulder meta-regression",
+    title   = "Prevalence of gastric precancerous lesions"
+  )
+
+plot_prev_precancer
+
+# ggsave(filename = "prev_preneoplasia_target.png", plot = get_last_plot(), width = 8, height = 5)
+
+
+###########################################
+```
+
+```{r}
+#| label:  4. H. pylori prevalence
+
+df_targets_hp <- do.call(rbind, lapply(names(hpylori_prev_target), function(nm) {
+  x <- hpylori_prev_target[[nm]]
+  data.frame(
+    indicador = nm,
+    prev      = x$prev,
+    ic_lb     = x$ic_lb,
+    ic_ub     = x$ic_ub
+  )
+}))
+
+
+df_targets_hp$estado <- factor(
+  df_targets_hp$indicador,
+  levels = c("PrevA_hpp", "PrevA_hpn"),
+  labels = c("Atrophy Hp+", "Atrophy Hp-")
+)
+
+
+plot_prev_hp <- ggplot(data = df_targets_hp,
+                       aes(
+                         y = prev,
+                         x = estado)) +
+  geom_point() +
+  geom_errorbar(aes(
+    ymin = ic_lb,
+    ymax = ic_ub),
+    width = 0.2) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  theme_minimal() +
+  labs(
+    y       = "Prevalence (95% CI)",
+    x       = "H. pylori status",
+    caption = "Data estimated from Mulder meta-regression, decomposed by H. pylori status, \nusing Ferrecio (2007) estimated infection prevalence in Chile",
+    title   = "Prevalence of gastric atrophy by H. pylori status"
+  )
+
+plot_prev_hp
+
+# ggsave(filename = "prev_prev_hp_target.png", plot = get_last_plot(), width = 8, height = 5)
+
+###############################################
+```
+
+```{r}
+#| label: 5. plot OLGA
+
+v_conteo <- lst_targets$PrevNG_combined$conteo
+v_size   <- lst_targets$PrevNG_combined$size
+
+df_targets_NG <- data.frame(
+  tramo  = factor(c("13-44", "45-56", "57-66", "67-83"),
+                  levels = c("13-44", "45-56", "57-66", "67-83")),
+  conteo = v_conteo,
+  size   = v_size,
+  prev   = v_conteo / v_size
+)
+
+
+## IC exacto binomial 
+v_ic <- mapply(function(x, n) binom.test(x, n)$conf.int, v_conteo, v_size)
+df_targets_NG$ic_lb <- v_ic[1, ]
+df_targets_NG$ic_ub <- v_ic[2, ]
+
+
+
+plot_prev_NG <- ggplot(data = df_targets_NG,
+                       aes(
+                         y = prev,
+                         x = tramo)) +
+  geom_point() +
+  geom_errorbar(aes(
+    ymin = ic_lb,
+    ymax = ic_ub),
+    width = 0.2) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  theme_minimal() +
+  labs(
+    y       = "Prevalence (95% CI)",
+    x       = "Age group",
+    caption = "Data collected from Bellolio et al. (2019); 95% CI: exact binomial",
+    title   = "Prevalence of normal mucosa / non-atrophic gastritis (OLGA 0) by age group"
+  )
+
+plot_prev_NG
+
+# ggsave(filename = "prev_olga0_target.png", plot = get_last_plot(), width = 8, height = 5)
+```
+
+# Load Markov Model
+
+## Markov model inputs
+
+```{r}
+#| eval: true
+#| label: load inputs params Markov Model
+
+
+# Load input file
+inputs_cg_MarkovModel <- readRDS("~/Documents/GitHub/Modelo_Prgrsn_CG_FONIS/INPUTS MODEL/MarkovModel_params_B.rds")
+
+# extract rti_vector for calibration displaisia -> pc1
+df_rti <- inputs_cg_MarkovModel[["df_rti"]]
+rti_vector <- purrr::map_dbl(df_rti$value, 
+                             ~ eval(parse(text = .x)))
+# Check input class
+class(inputs_cg_MarkovModel)
+```
+
+```{r}
+#| eval: true
+#| label: verificacion de largo de elementos
+
+
+lens <- sapply(inputs_cg_MarkovModel, length); lens[lens > 1]
+```
+
+## Markov Model functions
+
+```{r}
+#| eval: true
+#| label: function model
+
+
+# - inputs : PARAMETERS to be estimated through calibration
+# - outputs: correspond to the target data
+
+# call the Markov Model function in this R session
+source("GastricCancer_MarkovModel_Function.R") 
+
+# call competitive risk correction in this R session
+source("COMPETITIVE_RISK_CORRECTION.R")
+
+# test the Markov Model function (use de the complete params)
+output_base <- runs_gc_markov(inputs_cg_MarkovModel,
+                              return_trace = TRUE) ## FUNCIONA!!!
+
+
+#NOTA para la calibración, los valores del paper de Bellolio están tomados con pacientes sintomáticos.
+```
+
+# verif
+
+```{r}
+#| label: bloque transitorio de probabilidades de transicion de cancer a pre-cancer
+#| eval: false
+
+## estadio a evaluar
+#estadio_test <- 1
+
+## nombres de probabilidades precancer -> cancer (deteccion)
+#v_diag_test <- setNames(as.numeric(1:4 == estadio_test), c("p.1p1ca", "p.2p2ca", "p.3p3ca", "p.4p4ca"))
+
+# v_diag_test <- c(
+#  p.1p1ca = 0.033,      ## detección preclínico 1 -> clínico 1
+#  p.2p2ca = 0.132,        ## detección preclínico 2 -> clínico 2
+#  p.3p3ca = 0.413,        ## detección preclínico 3 -> clínico 3
+#  p.4p4ca = 0.439         ## detección preclínico 4 -> clínico 4
+# )
+
+
+## nombres de probabilidades entre estadios (progresion)
+# v_prog_test <- c(
+#  p.1p2p = 0.329,
+#  p.2p3p = 0.774,
+#  p.3p4p = 0.702
+# )
+
+# v_ingresados <- c(v_diag_test, v_prog_test)
+# stopifnot(all(is.na(v_ingresados) | (v_ingresados >= 0 & v_ingresados <= 1)))
+```
+
+```{r}
+#| eval: false
+
+df_medias <- readxl::read_xlsx("~/Documents/GitHub/Modelo_Prgrsn_CG_FONIS/CALIBRATION MODEL/CALIB_261021_B/resumen_cadenas_211026B.xlsx")
+
+
+col_cadena <- "chain"
+col_param  <- "Parametro"
+col_media  <- "Media"
+
+
+## armar inputs del modelo con los parámetros calibrados de una cadena
+armar_inputs_post <- function(df, cadena){
+  
+  df_ch <-  df[df[[col_cadena]] == cadena, ]
+  
+  v_medias <- setNames(as.numeric(df_ch[[col_media]]),
+                      df_ch[[col_param]])
+  
+  stopifnot(length(v_medias) > 0,             ## la cadena existe
+            !anyDuplicated(names(v_medias)))  ## un valor por parámetro
+  
+  inputs_post <- inputs_cg_MarkovModel
+  
+  ## separar parámetros por tramo
+  es_tramo <- grepl("_t[1-4]$", names(v_medias))
+  v_directos <- v_medias[!es_tramo]
+  v_base_tramo <- unique(sub("_t[1-4]$",
+                             "",
+                             names(v_medias)[es_tramo]))
+  
+  
+  ## reemplazos directos
+  stopifnot(all(names(v_directos) %in% names(inputs_post)))
+  
+  for(nm in names(v_directos)){
+    inputs_post[[nm]] <- unname(v_directos[nm])
+  }
+  
+  
+  ## reemplazos por tramo
+  for(b in v_base_tramo){
+    
+    v_t <- unname(v_medias[paste0(b, "_t", 1:4)])
+    stopifnot(!anyNA(v_t))
+    stopifnot(b %in% names(inputs_post))
+    
+    
+    f_expand <- if (exists(paste0("expand_", b))){
+      get(paste0("expand_", b))
+      
+    } else {
+      
+      function(t1, t2, t3, t4) c(rep(t1, 42), rep(t2, 10), rep(t3, 10), rep(t4, 20))
+      
+      }
+     
+    inputs_post[[b]] <-  f_expand(v_t[1], v_t[2], v_t[3], v_t[4])
+    stopifnot(length(inputs_post[[b]])== inputs_post$n.t) ## 82 ciclos
+    
+  }
+
+  return(inputs_post)  
+}
+
+
+## correr el modelo con las medias de cada cadena
+
+v_cadenas <- unique(df_medias[[col_cadena]])
+
+l_output_post <- lapply(setNames(v_cadenas, v_cadenas), function(ch){
+  runs_gc_markov(armar_inputs_post(df_medias, ch), return_trace = T)
+})
+
+
+
+
+
+## 3. estadio al diagnóstico (30-99 años): base vs media posterior de cada cadena
+prop_diag <- function(out) {
+  c(out$PropDiag_estadio1, out$PropDiag_estadio2,
+    out$PropDiag_estadio3, out$PropDiag_estadio4)
+}
+
+df_post_estadios <- data.frame(
+  estadio = 1:4,
+  base    = prop_diag(output_base),
+  sapply(l_output_post, prop_diag),
+  check.names = FALSE
+)
+
+## agregar el target RHC si lst_targets está cargado
+if (exists("lst_targets")) {
+  v_conteos <- sapply(1:4, function(k) lst_targets[[paste0("PropSick_estadio", k)]]$conteo)
+  df_post_estadios$target_RHC <- v_conteos / sum(v_conteos)
+}
+
+df_post_estadios
+
+```
+
+```{r}
+#| eval: false
+
+
+## estadio 4 no progresa a nada
+# if (estadio_test < 4) v_prog_test[estadio_test] <- 0
+
+v_diag_test
+v_prog_test
+
+
+## copia de los inputs y reemplazo de valores
+inputs_test <- inputs_cg_MarkovModel
+
+v_fijar <- c(v_diag_test, v_prog_test)
+v_fijar <- v_fijar[!is.na(v_fijar)]          ## solo los que se fijan
+
+## chequeafr que los nombres existen en los inputs
+stopifnot(all(names(v_fijar) %in% names(inputs_test)))
+
+## chequeo
+for (nm in names(v_fijar)) {
+  ## mismo largo que el original (escalar o vector por ciclo)
+  inputs_test[[nm]] <- rep(unname(v_fijar[nm]), length(inputs_test[[nm]]))
+}
+
+
+## ejecutar el modelo con los inputs modificados
+output_test <- runs_gc_markov(inputs_test, return_trace = TRUE)
+
+
+## estadio al diagnóstico (30-99 años): base vs prueba
+df_test_estadios <- data.frame(
+  estadio = 1:4,
+  
+  base    = c(output_base$PropDiag_estadio1, 
+              output_base$PropDiag_estadio2,
+              output_base$PropDiag_estadio3,
+              output_base$PropDiag_estadio4),
+  
+  prueba  = c(output_test$PropDiag_estadio1, 
+              output_test$PropDiag_estadio2,
+              output_test$PropDiag_estadio3, 
+              output_test$PropDiag_estadio4)
+)
+df_test_estadios
+
+
+## total de diagnósticos en la ventana 30-99 (fracción de la cohorte inicial)
+diag_ventana <- function(out) {
+  ciclos <- 13:length(out$diag_estadio1)
+  sum(out$diag_estadio1[ciclos], 
+      out$diag_estadio2[ciclos],
+      out$diag_estadio3[ciclos], 
+      out$diag_estadio4[ciclos])
+}
+
+c(base = diag_ventana(output_base), prueba = diag_ventana(output_test))
+
+library(writexl)
+write_xlsx(df_test_estadios, "estadios_stage_ch3.xlsx")
+```
+
+## Non-calibrated modelo outputs
+
+```{r}
+#| label: epidemiological outputs - targets
+#| eval: true
+
+options(scipen = 999)
+
+## tramos a plotear
+v_tramos <- c("20-39", "40-49", "50-59", "60-69", "70-79", "80-99")
+
+## 1. incidencia por tramo
+df_incidencia_edad <- data.frame(
+  tramo    = v_tramos,
+  tasa_inc = output_base$incidencia_edad
+)
+
+## 2. incidencia estandarizada (Segi)
+df_incidencia_nacional <- data.frame(
+  tasa_inc_asr = output_base$incidencia_nacional
+)
+
+## 3. mortalidad por tramo
+df_mortalidad <- data.frame(
+  tramo     = v_tramos,
+  tasa_mort = output_base$mortalidad
+)
+
+## 4. proporción por estadio en cada ciclo
+n_ciclos <- length(output_base$PropSick_estadio1)
+df_estadio_ciclo <- data.frame(
+  ciclo    = 1:n_ciclos,
+  edad     = 17 + (1:n_ciclos),
+  estadio1 = output_base$PropSick_estadio1,
+  estadio2 = output_base$PropSick_estadio2,
+  estadio3 = output_base$PropSick_estadio3,
+  estadio4 = output_base$PropSick_estadio4
+)
+
+## 5. Descriptivo: proporción por estadio agregada
+df_estadio_agg <- data.frame(
+  estadio = 1:4,
+  prop    = c(output_base$PropSick_estadio1_agg,
+              output_base$PropSick_estadio2_agg,
+              output_base$PropSick_estadio3_agg,
+              output_base$PropSick_estadio4_agg)
+)
+
+## 5.1 distribución de estadio al diagnóstico (TARGET 3, diagnósticos 30-99 años)
+
+df_estadio_diag <- data.frame(
+  estadio   = 1:4,
+  prop_diag = c(output_base$PropDiag_estadio1,
+                output_base$PropDiag_estadio2,
+                output_base$PropDiag_estadio3,
+                output_base$PropDiag_estadio4)
+)
+
+## 5.2 diagnósticos por estadio en cada ciclo (82 ciclos)
+## valores = fracción de la cohorte inicial diagnosticada en ese ciclo
+## edad    = edad al inicio de la transición (igual que en tasas_ciclo)
+df_diag_ciclo <- data.frame(
+  ciclo         = seq_along(output_base$diag_estadio1),
+  edad          = 17 + seq_along(output_base$diag_estadio1),
+  diag_estadio1 = output_base$diag_estadio1,
+  diag_estadio2 = output_base$diag_estadio2,
+  diag_estadio3 = output_base$diag_estadio3,
+  diag_estadio4 = output_base$diag_estadio4
+)
+
+## total de diagnósticos por ciclo (debe coincidir con los casos nuevos del modelo)
+df_diag_ciclo$diag_total <- rowSums(df_diag_ciclo[, c("diag_estadio1", "diag_estadio2",
+                                                      "diag_estadio3", "diag_estadio4")])
+
+
+
+## 6. prevalencia normal-gastritis en los tramos de evaluación
+
+l_filas_tramos_NG_excel <- list(
+  "19-44" = 2:27,
+  "45-56" = 28:39,
+  "57-66" = 40:49,
+  "67-83" = 50:66
+)
+
+## rev función entrega un valor por tramo
+stopifnot(length(output_base$PrevNG_combined) == length(l_filas_tramos_NG_excel))
+
+df_prev_NG <- data.frame(
+  tramo      = names(l_filas_tramos_NG_excel),
+  fila_desde = sapply(l_filas_tramos_NG_excel, min),
+  fila_hasta = sapply(l_filas_tramos_NG_excel, max),
+  prev_NG    = output_base$PrevNG_combined,
+  row.names  = NULL
+)
+
+
+
+v_filas_eval <- c(6, 21, 32, 46) + 12
+
+## rev función entrega un valor por edad puntual
+stopifnot(length(output_base$PrevNG_combined_punt) == length(v_filas_eval))
+
+ df_prev_NG_punt <- data.frame(
+  fila    = v_filas_eval,
+  edad    = 17 + v_filas_eval,
+  prev_NG = output_base$PrevNG_combined_punt )
+
+
+## 7. prevalencias preneoplásicas agregadas (edades filas 13:83)
+df_prev_agregadas <- data.frame(
+  indicador = c("PrevI_combined", "PrevD_combined", "PrevA_hpp", "PrevA_hpn"),
+  prev      = c(output_base$PrevI_combined,
+                output_base$PrevD_combined,
+                output_base$PrevA_hpp,
+                output_base$PrevA_hpn)
+)
+
+options(scipen = 999)
+
+## 8. tasa de mortalidad por ciclo
+df_mortalidad_ciclo <- data.frame(
+  ciclo     = seq_along(output_base$mortalidad_ciclo),
+  edad      = 17 + seq_along(output_base$mortalidad_ciclo),
+  tasa_mort = output_base$mortalidad_ciclo
+)
+
+## 9. tasa de incidencia por ciclo
+df_incidencia_ciclo <- data.frame(
+  ciclo    = seq_along(output_base$incidencia_ciclo),
+  edad     = 17 + seq_along(output_base$incidencia_ciclo),
+  tasa_inc = output_base$incidencia_ciclo
+)
+
+## 10. traza del modelo
+## requiere output_base <- runs_gc_markov(..., return_trace = TRUE)
+stopifnot(!is.null(output_base$m.M_no_prev))
+
+m_traza <- output_base$m.M_no_prev                 # 83 filas (ciclos 0 a 82) x 39 estados
+
+## chequeo: cada fila suma 1 (incluye Dead)
+stopifnot(all(abs(rowSums(m_traza) - 1) < 1e-8))
+
+df_traza <- data.frame(
+  ciclo = 0:(nrow(m_traza) - 1),                   # ciclo 0 = condición inicial
+  edad  = 18 + 0:(nrow(m_traza) - 1),              # 18 a 100 años
+  m_traza,
+  check.names = FALSE,                             # conserva nombres como "1preclinical"
+  row.names   = NULL                               # quita los rownames "cycle 0", ...
+)
+
+
+
+df_tasas_ciclo <- data.frame(
+  ciclo     = seq_along(output_base$incidencia_ciclo),
+  edad      = 17 + seq_along(output_base$incidencia_ciclo),
+  tasa_inc  = output_base$incidencia_ciclo,
+  tasa_mort = output_base$mortalidad_ciclo
+)
+```
+
+```{r}
+#| label: exportar cada df como una hoja de excel
+
+library(writexl)
+
+lst_outputs_excel <- list(
+  incidencia_tramo    = df_incidencia_edad,
+  incidencia_nacional = df_incidencia_nacional,
+  mortalidad_tramo    = df_mortalidad,
+  tasas_ciclo         = df_tasas_ciclo,
+  estadio_ciclo       = df_estadio_ciclo,
+  estadio_agregado    = df_estadio_agg,
+  estadio_diagnostico = df_estadio_diag,      
+  diag_ciclo          = df_diag_ciclo, 
+  prev_agregadas      = df_prev_agregadas,
+  prev_NG             = df_prev_NG,           
+  prev_NG_punt        = df_prev_NG_punt,      
+  traza               = df_traza
+)
+
+ write_xlsx(lst_outputs_excel, path = "outputs_modelo_base_301026_B.xlsx")
+```
+
+## Plot non-calibrated outputs
+
+```{r}
+#| label: plots incidencia y mortalidad
+
+
+## 1. tasas por tramo de edad 
+df_tasas_tramo <- data.frame(
+  tramo     = factor(v_tramos, levels = v_tramos),
+  tasa_inc  = output_base$incidencia_edad,
+  tasa_mort = output_base$mortalidad
+)
+
+df_tasas_tramo_long <- pivot_longer(
+  df_tasas_tramo,
+  cols      = c(tasa_inc, tasa_mort),
+  names_to  = "indicador",
+  values_to = "tasa"
+)
+
+plot_tramo <- ggplot(df_tasas_tramo_long,
+                  ## esteticas plot
+                  aes(x      = tramo, 
+                      y      = tasa,
+                      colour = indicador,
+                      group  = indicador)) +
+  
+  geom_line(linewidth = 0.6, alpha = 0.6) +
+  
+  geom_point(size = 3) +
+  
+  scale_colour_manual(values = c(tasa_inc  = "#2C7FB8", 
+                                 tasa_mort = "#D95F0E"),
+                      labels = c(tasa_inc  = "Incidencia", 
+                                 tasa_mort = "Mortalidad")) +
+  
+  labs(x     = "Tramo de edad (años)",
+       y     = "Tasa por 100.000 habs",
+       fill  = NULL,
+       title = "Tasas de incidencia y mortalidad por cáncer gástrico según tramo de edad") +
+  
+  theme_minimal() +
+  
+  theme(legend.position = "bottom")
+
+plot_tramo
+
+# ggsave(filename = "inc_mort_tramos.png", plot = get_last_plot())
+
+
+#############################################
+
+## 2. Tasas ciclo a ciclo
+df_tasas_ciclo_long <- pivot_longer(
+  df_tasas_ciclo,
+  cols      = c(tasa_inc, tasa_mort),
+  names_to  = "indicador",
+  values_to = "tasa"
+)
+
+plot_ciclo <- ggplot(df_tasas_ciclo_long,
+                  aes(x      = edad, 
+                      y      = tasa, 
+                      colour = indicador)) +
+  
+  geom_line(linewidth = 0.9) +
+  
+  scale_colour_manual(values = c(tasa_inc  = "#2C7FB8", 
+                                 tasa_mort = "#D95F0E"),
+                      
+                      labels = c(tasa_inc = "Incidencia", 
+                                 tasa_mort = "Mortalidad")) +
+  
+  scale_x_continuous(breaks = seq(20, 100, by = 10)) +
+  
+  labs(x      = "Edad (años)",
+       y      = "Tasa por 100.000 habs",
+       colour = NULL,
+       title  = "Tasas de incidencia y mortalidad por cáncer gástrico según edad") +
+  
+  theme_minimal() +
+  
+  theme(legend.position = "bottom")
+
+plot_ciclo
+
+# ggsave(filename = "inc_mort_ciclos.png", plot = get_last_plot())
+```
+
+```{r}
+#| label: epidemiological outputs - matplot
+#| eval: true
+
+## llamar a la cohort trace del modelo sin calibrar
+output_base_cohort_trace <- runs_gc_markov(inputs_cg_MarkovModel, return_trace = TRUE)
+
+
+## plotear cohort trace
+model_trace <- output_base_cohort_trace$m.M_no_prev
+v_edad  <- 17 + seq_len(nrow(model_trace))            # ciclo 0 = 18 años ... ciclo 82 = 100 años
+
+m_plot  <- model_trace[, colnames(model_trace) != "Dead"] # sin Dead (no aplastar la escala)
+col_set <- viridis::turbo(ncol(m_plot))
+
+matplot(v_edad,      ## eje X
+        m_plot,      ## eje Y
+        type = "l", 
+        lty  = 1, 
+        col  = col_set,
+        ylab = "Probability of state occupancy",
+        xlab = "Age",
+        main = "Cohort Trace - No intervention (pre-calibración)")
+
+legend("topright", colnames(m_plot), lty = 1, col = col_set, 
+       bty = "n", cex = 0.35, ncol = 6)
+```
+
+# Calibration params
+
+```{r}
+#| eval: true
+#| label: Specify calibration parameters  
+
+# names of input parameters to be calibrated -> transition probs en others
+v_param_names <- c(
+  
+  # nombres de parámetros a calibrar // distirbución a priori
+  
+                   ## Hp(-): probabilidades de transición
+                   "p.NnGn_t1",       # t1: normal -> gastritis Hp-  //  BETA
+                   "p.NnGn_t2",       # t2: normal -> gastritis Hp-  //  BETA
+                   "p.NnGn_t3",       # t3: normal -> gastritis Hp-  //  BETA
+                   "p.NnGn_t4",       # t4: normal -> gastritis Hp-  //  BETA
+                   "p.GnAn",          # gastritis  -> atrofia       //  BETA
+                   
+                   ## Hp(+): probabilidades de transición
+                   "p.NpGp_t1",       # t1: normal -> gastritis Hp+  //  BETA
+                   "p.NpGp_t2",       # t2: normal -> gastritis Hp+  //  BETA
+                   "p.NpGp_t3",       # t3: normal -> gastritis Hp+  //  BETA
+                   "p.NpGp_t4",       # t4: normal -> gastritis Hp+  //  BETA
+                   "p.GpAp",          # gastritis  -> atrofia        //  BETA
+
+                   ## atrifia - metaplasia
+                   "p.AI_t1",         # t1_hpn atrofia -> metaplasia    //  BETA
+                   "p.AI_t2",         # t2_hpn atrofia -> metaplasia    //  BETA
+                   "p.AI_t3",         # t3_hpn atrofia -> metaplasia    //  BETA
+                   "p.AI_t4",         # t4_hpn atrofia -> metaplasia    //  BETA
+                   
+                   ## metaplasia - displasia
+                   "p.ID_t1",         # t1: metaplasia  -> displasia   //  BETA
+                   "p.ID_t2",         # t2: metaplasia  -> displasia   //  BETA
+                   "p.ID_t3",         # t3: metaplasia  -> displasia   //  BETA
+                   "p.ID_t4",         # t4: metaplasia  -> displasia   //  BETA
+                   
+                   ## displasia - preclinico
+                   "p.D1p_t1",        # t1: displasia  -> preclinico1   //  BETA
+                   "p.D1p_t2",        # t2: displasia  -> preclinico1   //  BETA
+                   "p.D1p_t3",        # t3: displasia  -> preclinico1   //  BETA
+                   "p.D1p_t4",        # t4: displasia  -> preclinico1   //  BETA
+
+                   ## preclinico - cancer
+                   "p.1p1ca",         # preclinico1 -> clinico1     //  UNIF
+                   "p.1p2p",          # preclinico1 -> preclinico2  //  UNIF
+                   "p.2p2ca",         # preclinico2 -> clinico2     //  UNIF
+                   "p.2p3p",          # preclinico2 -> preclinico3  //  UNIF
+                   "p.3p3ca",         # preclinco3  -> clinico3     //  UNIF
+                   "p.3p4p",          # preclinico3 -> preclinico4  //  UNIF
+                   "p.4p4ca"          # preclinico4 -> clinico4     //  UNIF
+)
+
+n_param <- length(v_param_names)             ## 23 <-  número de parámetros a calibrar
+```
+
+## Beta params
+
+```{r}
+#| eval: true
+#| label: parameters from beta distribution
+
+## For transition probabilities where the exact plausible range is unknown, 
+## we used the point estimation as mean and (mean * 0.1) as sd for derivative 
+## the shape1 (alpha) and shape2(beta) params for to define the beta distribution
+
+val_D1p  <- as.numeric(inputs_cg_MarkovModel[["p.D1p_base"]])
+val_ID   <- as.numeric(inputs_cg_MarkovModel[["p.ID"]])
+val_AI   <- as.numeric(inputs_cg_MarkovModel[["p.AI"]]) 
+val_NnGn <- as.numeric(inputs_cg_MarkovModel[["p.NnGn"]])
+val_NpGp <- as.numeric(inputs_cg_MarkovModel[["p.NpGp"]])
+
+params_beta <- c(
+  
+  "p.NnGn_t1", "p.NnGn_t2", "p.NnGn_t3", "p.NnGn_t4", 
+  
+  "p.GnAn", 
+  
+  "p.NpGp_t1", "p.NpGp_t2", "p.NpGp_t3", "p.NpGp_t4", 
+  
+  "p.GpAp",
+  
+  "p.AI_t1", "p.AI_t2", "p.AI_t3", "p.AI_t4",
+  
+  "p.ID_t1",  "p.ID_t2",  "p.ID_t3",  "p.ID_t4",
+  
+  "p.D1p_t1", "p.D1p_t2", "p.D1p_t3", "p.D1p_t4"
+  )
+
+
+# tramos que reciben CV alto (más libertad por el gradiente etario, cv = 0.75)
+params_tramos <- c(
+  
+  "p.NnGn_t1", "p.NnGn_t2", "p.NnGn_t3", "p.NnGn_t4",
+   
+  "p.NpGp_t1", "p.NpGp_t2", "p.NpGp_t3", "p.NpGp_t4",
+  
+  "p.AI_t1", "p.AI_t2", "p.AI_t3", "p.AI_t4",
+  
+  "p.ID_t1", "p.ID_t2", "p.ID_t3", "p.ID_t4",
+  
+  "p.D1p_t1", "p.D1p_t2", "p.D1p_t3", "p.D1p_t4")
+
+
+# vectores del tamaño de n_param llenos de NA
+v_alpha <- setNames(rep(NA, n_param), v_param_names)
+v_beta  <- setNames(rep(NA, n_param), v_param_names)
+
+v_mean_beta <- sapply(params_beta, function(p) {
+  
+  ## trat prob. normal -> gastritis Hp-
+  if (grepl("^p\\.NnGn_t", p)) {
+    return(val_NnGn)
+  
+  ## trat prob. normal -> gastritis Hp+
+  } else if (grepl("^p\\.NpGp_t", p)) {
+    return(val_NpGp)
+  
+  ## trat prob. metaplasia -> displasia
+  } else if (grepl("^p\\.ID_t", p)) {
+    return(val_ID)
+  
+  ## trat prob displasia -> pre_clinical1  
+  } else if (grepl("^p\\.D1p_t", p)) {
+    return(val_D1p)
+    
+  ## trat prob atrofia -> metaplasia
+  } else if (grepl("^p\\.AI_t", p)) {   
+    return(val_AI)
+    
+  } else {
+    return(as.numeric(inputs_cg_MarkovModel[[p]]))
+  }
+  
+})
+
+v_cv_beta <- ifelse(params_beta %in% params_tramos, 0.75, 0.5)
+names(v_cv_beta) <- params_beta
+
+## p.NpGp_t* tiene media alta (~0.45); CV 0.75 se obtienen shapes < 1 (beta en U) 
+## es como si a priori se pensara que esta prob es muy grande o muy pequeña, pero no centrada
+## bajar el CV para mantener un prior campana ancho.
+v_cv_beta[grep("^p\\.NpGp_t", names(v_cv_beta))] <- 0.5
+
+v_sd_beta   <- v_mean_beta * v_cv_beta
+
+# Calcular y llenar solo las posiciones Beta en los vectores maestros
+
+## Shape 1
+v_alpha[params_beta] <- v_mean_beta * ( (v_mean_beta * (1 - v_mean_beta) / v_sd_beta^2) - 1 )
+
+## Shape 2
+v_beta[params_beta]  <- (1 - v_mean_beta) * ( (v_mean_beta * (1 - v_mean_beta) / v_sd_beta^2) - 1 )
+```
+
+```{r}
+#| label: verif beta params
+#| eval: false
+#| 
+
+data.frame(
+  param = params_beta,
+  mean  = v_mean_beta,
+  sd    = v_sd_beta,
+  alpha = v_alpha[params_beta],
+  beta  = v_beta[params_beta]
+)
+
+# verif all shape params >1
+all(v_alpha[params_beta] > 1) ## todos los alfa mayor a 1
+all(v_beta[params_beta]  > 1) ## todos los beta mayor a 1
+```
+
+## Uniform params
+
+```{r}
+#| eval: true
+#| label: parameters from uniform distribution
+
+# range on input search space -> rango valores los inputs de parámetros entre los cuales mantener la búsqueda.
+# transition probabilities will be considerer to come from a uniform distribution, with range in the reported literature
+
+params_unif <- c("p.1p1ca", "p.1p2p", "p.2p2ca", "p.2p3p", "p.3p3ca", "p.3p4p", "p.4p4ca")
+
+# Creamos vectores maestros del tamaño de n_param llenos de NA
+v_lb <- setNames(rep(NA, n_param), v_param_names)
+v_ub <- setNames(rep(NA, n_param), v_param_names)
+
+# Lower Bound
+v_lb["p.1p1ca"]     <- 0 # 0.069671          ## preclinico 1 - clinico 1
+v_lb["p.1p2p"]      <- 0 # 0.122932          ## prelcinico 1 - preclinico 2
+v_lb["p.2p2ca"]     <- 0 # 0.252867          ## preclinico 2 - clinico 2
+v_lb["p.2p3p"]      <- 0.5 # 0.122932          ## prelcinico 2 - preclinico 3
+v_lb["p.3p3ca"]     <- 0.1 # 0.252867          ## prelcinico 3 - clinico 3
+v_lb["p.3p4p"]      <- 0.5                     ## prelcinico 3 - preclinico 4
+v_lb["p.4p4ca"]     <- 0.5 # 0.339724          ## prelcinico 4 - clinico 4
+
+# Upper Bound
+v_ub["p.1p1ca"]     <- 0.10 # 0.155649        ## preclinico 1 - clinico 1
+v_ub["p.1p2p"]      <- 0.50 # 0.260602        ## preclinico 1 - preclinico 2
+v_ub["p.2p2ca"]     <- 0.30 # 0.499200        ## preclinico 2 - clinico 2
+v_ub["p.2p3p"]      <- 1 # 0.260602           ## preclinico 2 - preclinico 3
+v_ub["p.3p3ca"]     <- 0.7 # 0.499200           ## preclinico 3 - clinico 3
+v_ub["p.3p4p"]      <- 1                      ## preclinico 3 - preclinico 4
+v_ub["p.4p4ca"]     <- 1 # 0.997823           ## preclinico 4 - clinico 4
+```
+
+## Order params
+
+```{r}
+
+## NUEVO
+
+## Restriccion de probabilidades de deteccion
+v_detect_orden <- c("p.1p1ca", "p.2p2ca", "p.3p3ca", "p.4p4ca")
+
+## funcion de evaluacion
+cumple_orden_detect <-  function(m){
+  m <-  m[, v_detect_orden, drop = FALSE]
+  
+  (m[,1] <= m[, 2]) & (m[, 2] <= m[, 3]) & (m[, 3] <= m[, 4])
+  
+}
+
+## probabilidad de cumplir el orden bajo las priors uniformes actuales
+## constante de normalización de la prior truncada
+
+set.seed(123)
+n_mc <- 1e6
+m_mc <- sapply(v_detect_orden, function(p) runif(n_mc, 
+                                                min = v_lb[p], 
+                                                max = v_ub[p]))
+
+p_orden_detec  <- mean(cumple_orden_detect(m_mc))
+
+log_norm_orden <- -log(p_orden_detec)          ## se suma a la log-prior de los sets válidos, para integrar 1
+
+rm(m_mc)
+
+p_orden_detec
+
+###############################################
+###############################################
+
+
+## Restricción de orden en displasia -> preclínico 1, por tramo etario
+## p.D1p_t1 <= p.D1p_t2 <= p.D1p_t3 <= p.D1p_t4
+v_D1p_order <- c("p.D1p_t1", "p.D1p_t2", "p.D1p_t3", "p.D1p_t4")
+
+## las 4 priors deben ser idénticas para que ordenar sea exacto
+stopifnot(length(unique(v_alpha[v_D1p_order])) == 1,
+          length(unique(v_beta[v_D1p_order]))  == 1)
+
+## función de evaluación: TRUE si el set (fila) respeta el orden de p.D1p por tramo
+cumple_orden_D1p <- function(m) {
+  m <- m[, v_D1p_order, drop = FALSE]
+  (m[, 1] <= m[, 2]) & (m[, 2] <= m[, 3]) & (m[, 3] <= m[, 4])
+}
+
+## constante normalizadora: 4 valores iid quedan ordenados con prob. 1/4! -> log(4!) = log(24)
+log_norm_D1p <- log(factorial(4))
+
+log_norm_D1p   ## 3.178
+```
+
+```{r}
+#| label: chck v_params
+#| eval: false
+
+
+check_prior <- data.frame(
+  param    = v_param_names,
+  has_beta = !is.na(v_alpha),
+  has_unif = !is.na(v_lb)
+)
+
+all(check_prior$has_beta != check_prior$has_unif)
+```
+
+# Priori distribucion
+
+## Sampling priori distirbutions
+
+```{r}
+#| eval: true
+#| label: Sampling from prior dsitribution. Calibration function p1 - IMIS
+
+
+# Specify seed (for reproducible sequence of random numbers)
+set.seed(1989)
+
+# number of random samples
+n_samp <- 35000
+
+
+### Calibration Functions
+
+# Write function to sample from prior raw
+sample_prior_raw <- function(n_samp){
+  
+  m_lhs_unit   <- randomLHS(n = n_samp,        ## matriz using latin hypercube sampling
+                            k = n_param)
+  
+  m_param_samp <- matrix(nrow = n_samp,        ## create an empty matrix for final results
+                         ncol = n_param)
+  
+  colnames(m_param_samp) <- v_param_names      ## asign names to columns to the empty matrix
+  
+  
+  for (i in 1:n_param) {                       ## iteration loop for each one of the n_param
+    
+    # Conditional logic to choose the correct quantile function
+    if (!is.na(v_alpha[i])) {
+      
+      # prior using beta distributions
+      m_param_samp[, i] <- qbeta(m_lhs_unit[,i],
+                                 shape1 = v_alpha[i],
+                                 shape2 = v_beta[i])
+      
+    } else {
+      
+      # prior using uniform distributions
+      m_param_samp[, i] <- qunif(m_lhs_unit[,i],
+                                 min = v_lb[i],
+                                 max = v_ub[i])
+    }
+  }
+  return(m_param_samp) ## end of the function and return the fill empty matrix m_param_samp
+}
+
+# view resulting parameter set samples
+# pairs.panels(sample_prior(1000))
+```
+
+```{r}
+
+## NUEVOOO
+
+##  muestreo con rechazo -> solo sets que respetan el orden de detección
+
+sample_prior <- function(n_samp) {
+  
+  l_ok <- list()
+  n_ok <- 0
+  
+  while (n_ok < n_samp) {
+    
+    ## pedir de más según la tasa de aceptación 
+    n_pedir <- ceiling((n_samp - n_ok) / p_orden_detec * 1.1) + 10
+    
+    m_new <- sample_prior_raw(n_pedir)
+    
+    
+    ## orden de combinaciones de parámetros
+    
+    ## ordenar p.D1p_t1:t4
+    m_new[, v_D1p_order] <- t(apply(m_new[, v_D1p_order, drop = FALSE], 1, sort))
+    
+    ## rechazar por orden de deteccion
+    m_new <- m_new[cumple_orden_detect(m_new), , drop = FALSE]
+    
+    l_ok[[length(l_ok) + 1]] <- m_new
+    n_ok <- n_ok + nrow(m_new)
+    
+  }
+  
+  m_out <- do.call(rbind, l_ok)[1:n_samp, , drop = FALSE]
+  
+  stopifnot(all(cumple_orden_detect(m_out)),  ## chequeo prob de deteccion
+            all(cumple_orden_D1p(m_out)))     ## chequeo prob de disp -> preclinico
+  return(m_out)
+}
+#########
+```
+
+## Calc. log-priori
+
+```{r}
+#| label: Prior distribution. Calibration function p2 - IMIS
+#| eval: true
+
+
+###  PRIOR  ### 
+# Write functions to evaluate log-prior and prior
+
+# function that calculates the log-prior
+## suma de la log densidad de cada parámetro
+calc_log_prior <- function(v_params){
+  
+  if (is.null(dim(v_params))) {             # If vector, change to matrix
+    v_params <- t(v_params)                 # matrix transformation
+  }
+  
+  n_samp <- nrow(v_params)                  # param set in the matrix
+  colnames(v_params) <- v_param_names       # columns names
+  lprior <- rep(0, n_samp)                  # vector full of 0, one for each sample to evaluate
+  
+  for (i in 1:n_param) {                    # loop function
+
+    
+# Conditional logic to choose the correct density function
+    if (!is.na(v_alpha[i])) {
+      
+      # log-prior using beta distributions
+      lprior <- lprior + dbeta(v_params[, i],
+                               shape1 = v_alpha[i],
+                               shape2 = v_beta[i], 
+                               log    = TRUE)
+      
+    } else {
+      
+      # log-prior using uniform distributions
+      lprior <- lprior + dunif(v_params[, i],
+                               min = v_lb[i],
+                               max = v_ub[i], 
+                               log = TRUE)
+    }
+  }
+  
+  ###### modif (solo probs de deteccion)
+  # ok_orden <- cumple_orden_detect(v_params)
+  # lprior   <- ifelse(ok_orden, lprior + log_norm_orden, -Inf)
+  ######
+  
+  ##### modif (priobs de deteccion + dis a preclinico)
+  ok_orden <- cumple_orden_detect(v_params) & cumple_orden_D1p(v_params)
+  lprior   <- ifelse(ok_orden, lprior + log_norm_orden + log_norm_D1p, -Inf)
+  #####
+  
+  
+  return(lprior)
+  
+}
+
+
+
+## verificacion funcion:
+## desde samplei_priori, usa 10 sets de parámetros (matriz 10x29)
+## para cada set suma la log densidad de los 29 params
+calc_log_prior(v_params = sample_prior(10))
+
+
+## Calculo de prioi
+# function that calculates the (non-log) prior, from the prior execute previously
+## una fucnion dentro de una funcion
+calc_prior <- function(v_params) { 
+  exp(calc_log_prior(v_params)) 
+}
+
+
+## verificacion para cada set, pero sin log
+calc_prior(v_params = sample_prior(100))   ## prior calculated for 100 sample priors
+
+## hasta aquí funciona bien!
+```
+
+```{r}
+#| label: chequeo a priori
+#| eval: false
+
+# El log-prior de muestras válidas debe ser finito y negativo
+samp_test <- sample_prior(10)
+lp <- calc_log_prior(samp_test)
+all(is.finite(lp))   # debe ser TRUE
+```
+
+# Likelihood function
+
+```{r}
+#| eval: true
+
+# calibration targets
+v_target_names <- c(
+  # Targets
+                    ## Cancer targets
+                    "incidencia",                 ## Incidencia estandarizada
+                    "incidencia_edad",            ## Incidencia por edad específica
+                    "PropSick_stages",            ## RHC con código C-16
+                    "PrevNG_combined",            ## Prevalencia de normal-gastritis
+                    "PrevI_combined",             ## Prevalencia de metaplasia intestinal
+                    "PrevD_combined",             ## Prevalencia de displasia
+                    "PrevA_hpp",                  ## Prevalencia de atrofia hp+
+                    "PrevA_hpn"                   ## Prevalencia de atrofia hp-
+                    
+                    )    ## nombre de targets de calibración 
+
+
+n_target <- length(v_target_names)                ## número de targets de calibración
+```
+
+```{r}
+#| eval: true
+#| label: Likelihood function. Calibration function p3 - IMIS
+
+###  LIKELIHOOD  ###
+# A list to index each target (indicate in wich cycles to evaluate model result to compare with real data)
+
+# Write functions to evaluate log-likelihood and likelihood
+
+# helpers fucntions to prepare output before comparison against targets
+logit <- function(p) log(p/(1-p)) # probability to logit scale - log(odds)
+
+clamp <- function(p, eps = 1e-10) pmin(pmax(p, eps), 1 - eps)  ## evita valores 0 para no obtener -inf en la binomiales
+
+## expandir vector de probabilidades de displasia a preclinico
+expand_p.D1p <- function(t1, t2, t3, t4) {
+  c(rep(t1, 42), rep(t2, 10), rep(t3, 10), rep(t4, 20))
+}
+
+## expandir vector de probabilidades de metaplasia a displasia
+expand_p.ID <- function(t1, t2, t3, t4) {
+  c(rep(t1, 42), rep(t2, 10), rep(t3, 10), rep(t4, 20))
+}
+
+## expandir vector de probabilidades de atrofia a displasia
+expand_p.AI <- function(t1, t2, t3, t4) {
+  c(rep(t1, 42), rep(t2, 10), rep(t3, 10), rep(t4, 20))
+}
+
+## expandir vector de probabilidades de normal a gastritis Hp-
+expand_p.NnGn <- function(t1, t2, t3, t4) {
+  c(rep(t1, 42), rep(t2, 10), rep(t3, 10), rep(t4, 20))
+}
+
+## expandir vector de probabilidades de normal a gastritis Hp+
+expand_p.NpGp <- function(t1, t2, t3, t4) {
+  c(rep(t1, 42), rep(t2, 10), rep(t3, 10), rep(t4, 20))
+}
+
+# function to calculate the log-likelihood
+calc_log_lik <- function(v_params){
+  
+  # par_vector: a vector (or matrix) of model parameters 
+  if (is.null(dim(v_params))) {         # If vector, change to matrix
+    v_params <- t(v_params) 
+  }
+  
+  n_samp <- nrow(v_params)              # param set to evaluate
+  
+  v_llik <- matrix(0,                   # matrix full of 0
+                   nrow = n_samp,       # each row is a param set
+                   ncol = n_target)     # each column is a specific target: ntarget created in the first chunk below
+  
+  llik_overall <- numeric(n_samp)       # empty vector to save result from each para set 
+  
+  
+  for (j in 1:n_samp) {       # j=1; loop function
+    jj <- tryCatch( {         # tryCatch() -> function for to catch erros and warnings running an R code
+                              # with this, if a param set make the model colapse, not the entire function stops
+      
+      # Copia completa de todos los parámetros
+      v_params_all <- inputs_cg_MarkovModel
+      
+      # Sobreescribir parámetros calibrados 
+      params_no_rti <- v_param_names[!v_param_names %in% c("p.D1p_t1", "p.D1p_t2", "p.D1p_t3", "p.D1p_t4",
+                                                           "p.ID_t1", "p.ID_t2", "p.ID_t3", "p.ID_t4",
+                                                           "p.AI_t1", "p.AI_t2", "p.AI_t3", "p.AI_t4",
+                                                           "p.NnGn_t1", "p.NnGn_t2", "p.NnGn_t3", "p.NnGn_t4",
+                                                           "p.NpGp_t1", "p.NpGp_t2", "p.NpGp_t3", "p.NpGp_t4")]
+      
+      v_params_all[params_no_rti] <- v_params[j, params_no_rti]
+      
+      v_params_all[["p.D1p"]] <- expand_p.D1p(
+        v_params[j, "p.D1p_t1"],               ## 20 - 59
+        v_params[j, "p.D1p_t2"],               ## 60 - 69
+        v_params[j, "p.D1p_t3"],               ## 70 - 79
+        v_params[j, "p.D1p_t4"]                ## 80 - 99
+        )
+      
+      
+      
+      v_params_all[["p.ID"]] <- expand_p.ID(
+        v_params[j, "p.ID_t1"],                ## 20 - 59
+        v_params[j, "p.ID_t2"],                ## 60 - 69
+        v_params[j, "p.ID_t3"],                ## 70 - 79
+        v_params[j, "p.ID_t4"]                 ## 80 - 99
+        )
+
+      v_params_all[["p.AI"]] <- expand_p.AI(
+        v_params[j, "p.AI_t1"],                ## 20 - 59
+        v_params[j, "p.AI_t2"],                ## 60 - 69
+        v_params[j, "p.AI_t3"],                ## 70 - 79
+        v_params[j, "p.AI_t4"]                 ## 80 - 99
+        )
+      
+            v_params_all[["p.NnGn"]] <- expand_p.NnGn(
+        v_params[j, "p.NnGn_t1"],              ## 20 - 59
+        v_params[j, "p.NnGn_t2"],              ## 60 - 69
+        v_params[j, "p.NnGn_t3"],              ## 70 - 79
+        v_params[j, "p.NnGn_t4"]               ## 80 - 99
+        )
+
+      v_params_all[["p.NpGp"]] <- expand_p.NpGp(
+        v_params[j, "p.NpGp_t1"],              ## 20 - 59
+        v_params[j, "p.NpGp_t2"],              ## 60 - 69
+        v_params[j, "p.NpGp_t3"],              ## 70 - 79
+        v_params[j, "p.NpGp_t4"]               ## 80 - 99
+        )
+                       # Reconstruir vectores temporales desde valores base calibrados
+                       # p.D1p_j <- v_params[j, "p.D1p_base"]
+                       # enlace para pasar p.D1p_base_j, a p.D1p que recibe el modelo.
+                       # v_params_all[["p.D1p"]] <- 1 - exp(-(-log(1 - p.D1p_j)) * rti_vector)
+      
+      
+      
+      # Ejecutar el modelo con el set completo
+      model_res <- runs_gc_markov(v_params_all)
+      
+
+###  Calculate log-likelihood of model outputs to targets  ###
+      ## chequear que las salidas previas existan!!!
+      stopifnot(
+        !is.null(model_res$incidencia_nacional),
+        !is.null(model_res$incidencia_edad),
+        !is.null(model_res$PropDiag_estadio1),
+        !is.null(model_res$PropDiag_estadio2),
+        !is.null(model_res$PropDiag_estadio3),
+        !is.null(model_res$PropDiag_estadio4),
+        !is.null(model_res$PrevA_hpp),  
+        !is.null(model_res$PrevA_hpn),
+        !is.null(model_res$PrevNG_combined)
+      )
+      
+      ## TARGET 1: incidencia nacional ASR (normal, escalar)
+   #   v_llik[j, 1] <- dnorm(
+   #     x    = model_res$incidencia_nacional,
+   #      mean = lst_targets$incidencia$value,
+   #      sd   = lst_targets$incidencia$sd,
+   #      log  = TRUE
+   #   )
+      
+      v_llik[j, 1] <- 0 # ex-target de incidencia nacional. Dejado en caro para no mover el orden del modelo.
+
+      ## TARGET 2: incidencia por edad (normal, 6 tramos)
+      v_llik[j, 2] <- sum(dnorm(
+        x    = model_res$incidencia_edad,
+        mean = lst_targets$incidencia_edad$value,
+        sd   = lst_targets$incidencia_edad$sd,
+        log  = TRUE
+      ))
+
+      ## TARGET 3: estadios clínicos (multinomial)
+      v_obs_conteos <- c(
+        lst_targets$PropSick_estadio1$conteo,
+        lst_targets$PropSick_estadio2$conteo,
+        lst_targets$PropSick_estadio3$conteo,
+        lst_targets$PropSick_estadio4$conteo
+      )
+      
+    #  v_mod_prop_agg <- c(
+    #    model_res$PropSick_estadio1_agg,
+    #    model_res$PropSick_estadio2_agg,
+    #    model_res$PropSick_estadio3_agg,
+    #    model_res$PropSick_estadio4_agg
+    #  )
+      
+      ## prop de cada estadio que ocurre en el modelo
+      v_mod_prop_diag <- c(
+        model_res$PropDiag_estadio1,
+        model_res$PropDiag_estadio2,
+        model_res$PropDiag_estadio3,
+        model_res$PropDiag_estadio4
+      )
+      
+      v_llik[j, 3] <- dmultinom(
+        x    = v_obs_conteos,
+        prob = v_mod_prop_diag,
+        log  = TRUE
+      )
+
+      ## TARGET 4: gastritis/OLGA-0 (binomial, 4 tramos)
+#      v_llik[j, 4] <- sum(dbinom(
+#        x    = lst_targets$PrevNG_combined$conteo,
+#        size = lst_targets$PrevNG_combined$size,
+#        prob = clamp(model_res$PrevNG_combined),
+#        log  = TRUE
+#      ))
+
+      ## Targat 4: multinomial olga0
+      ## N° esperado: paciente bellolio por tramo * prev NG del modelo en cada tramo
+      v_prob_NG_tramo <- lst_targets$PrevNG_combined$size * clamp(model_res$PrevNG_combined) 
+      ## prop de olga0 por tramo (total esperado por tramo/total esperado)
+      v_prob_NG_tramo <- v_prob_NG_tramo / sum(v_prob_NG_tramo)
+      
+      ## dristrib. Multinom
+      v_llik[j, 4] <- dmultinom(
+        x    = lst_targets$PrevNG_combined$conteo, ## casos observados por tramo
+        prob = v_prob_NG_tramo,                    ## prob de reparto por tramo
+        log  = TRUE
+      )
+      
+      
+      ## TARGET 5: metaplasia (normal en logit)
+      v_llik[j, 5] <- dnorm(
+        x    = logit(clamp(model_res$PrevI_combined)),
+        mean = lst_targets$PrevI_combined$logit_pred,
+        sd   = lst_targets$PrevI_combined$sd_logit,
+        log  = TRUE
+      )
+
+      ## TARGET 6: displasia (normal en logit)
+      v_llik[j, 6] <- dnorm(
+        x    = logit(clamp(model_res$PrevD_combined)),
+        mean = lst_targets$PrevD_combined$logit_pred,
+        sd   = lst_targets$PrevD_combined$sd_logit,
+        log  = TRUE
+      )
+
+      ## TARGET 7: atrofia hp+ (normal en logit)
+      v_llik[j, 7] <- dnorm(
+        x    = logit(clamp(model_res$PrevA_hpp)),
+        mean = lst_targets$PrevA_hpp$logit_pred,
+        sd   = lst_targets$PrevA_hpp$sd_logit,
+        log  = TRUE
+      )
+
+      ## TARGET 8: atrofia hp- (normal en logit)
+      v_llik[j, 8] <- dnorm(
+        x    = logit(clamp(model_res$PrevA_hpn)),
+        mean = lst_targets$PrevA_hpn$logit_pred,
+        sd   = lst_targets$PrevA_hpn$sd_logit,
+        log  = TRUE
+      )
+
+      llik_overall[j] <- sum(v_llik[j, ])
+
+    }, error = function(e) NA) # { message("set ", j, ": ", conditionMessage(e)); NA })
+
+    if (is.na(jj)) llik_overall[j] <- -Inf
+  }
+
+  return(llik_overall)
+}
+    
+calc_likelihood <- function(v_params){
+  
+  # Al restar el máximo, el "mejor" set de parámetros tendrá exp(0) = 1, 
+  # y los demás escalarán en proporción, evitando el underflow a cero absoluto.
+  # v_llik <- calc_log_lik(v_params)
+  # max_llik <- max(v_llik, na.rm = TRUE)
+  # return(exp(v_llik - max_llik))
+  
+  ## Alarid
+  exp(calc_log_lik(v_params))
+  # con esto, cada muestra tiene su propia verosimilitud, sin reescalar segun las demas muestras
+  # así, los pesos que se comparan en imis son comparables al lote inical, de cada iteracion y entre cadenas
+  # lo unico es que hay que revisar ya que exp(x) = 0 cuando, x ~ -745
+  # si una iteracion, todas las muestras quedan bajo ese valor, imis falla (0/0)
+  
+} 
+  
+calc_log_lik(v_params = sample_prior(100))
+
+```
+
+# Posterior distribution
+
+```{r}
+#| eval: true
+#| label: Posterior distribution. calibration function p4 - IMIS
+
+
+###  POSTERIOR  ###
+# Write functions to evaluate log-posterior and posterior
+
+# function that calculates the log-posterior
+calc_log_post <- function(v_params) { 
+  lpost <- calc_log_prior(v_params) + calc_log_lik(v_params)
+  return(lpost) 
+}
+
+calc_log_post(v_params = sample_prior(100))
+
+# function that calculates the (non-log) posterior
+# calc_post <- function(v_params) { 
+#  exp(calc_log_post(v_params)) 
+#}
+
+# calc_post(v_params = sample_prior(10))
+
+
+## reemplazada para evitar underflow (exp(x)=0) cuando x < -745
+calc_post <- function(v_params) { 
+  log_post     <- calc_log_post(v_params)     ## log-posterior absoluta (log.prior + log-lokelihood)
+  log_post_max <- max(log_post, na.rm = TRUE)
+  exp(log_post - log_post_max)
+}
+
+```
+
+```{r}
+m_test <- sample_prior(5)
+calc_log_prior(m_test)   # debería ser finito
+calc_log_lik(m_test)
+```
+
+```{r}
+#| eval: false
+#| label: calibrate - one core
+
+## revisar parámetros para calibrar, el B.re 
+
+# record start time of calibration
+t_init <- Sys.time()
+
+###  Bayesian calibration using IMIS  ###
+# define three functions needed by IMIS: prior(x), likelihood(x), sample.prior(n)
+prior <- calc_prior
+likelihood <- calc_likelihood
+sample.prior <- sample_prior
+
+# run IMIS
+fit_imis <- IMIS(B = 1000,        # the incremental sample size at each iteration of IMIS
+                 B.re = n_samp,   # the desired posterior sample size
+                 number_k = 10,   # the maximum number of iterations in IMIS
+                 D = 0) 
+
+# obtain draws from posterior
+m_calib_res <- fit_imis$resample
+
+# Calculate log-likelihood (overall fit) and posterior probability of each sample
+m_calib_res <- cbind(m_calib_res, 
+                      "Overall_fit"    = calc_log_lik(m_calib_res[, v_param_names]),
+                      "Posterior_prob" = calc_post(m_calib_res[, v_param_names]))
+
+# normalize posterior probability
+m_calib_res[,"Posterior_prob"] <- m_calib_res[,"Posterior_prob"]/sum(m_calib_res[, "Posterior_prob"])
+
+# Calculate computation time
+comp_time <- Sys.time() - t_init
+
+```
+
+```{r}
+#| eval: false
+#| 
+print(comp_time)
+
+# verificar dimensiones del resultado
+dim(m_calib_res)
+head(m_calib_res)
+
+# resumen de la posterior
+summary(m_calib_res[, "Overall_fit"])
+summary(m_calib_res[, "Posterior_prob"])
+```
+
+```{r}
+#| eval: false
+#| 
+nrow(unique(m_calib_res[, v_param_names]))
+
+# verificar varianza de cada parámetro
+apply(m_calib_res[, v_param_names], 2, var)
+```
+
+```{r}
+#| eval: false
+#| label: chequeos varios
+
+
+# tomar el set único encontrado
+v_unique <- unique(m_calib_res[, v_param_names])[1, ]
+
+# correr el modelo
+v_params_all <- inputs_cg_MarkovModel
+
+              # params_no_rti <- v_param_names[!v_param_names %in% c("p.D1p")]
+params_no_rti <- v_param_names[!v_param_names %in% c("p.D1p_t1","p.D1p_t2","p.D1p_t3","p.D1p_t4")]
+
+v_params_all[params_no_rti] <- v_unique[params_no_rti]
+
+
+            # v_params_all[["p.Dn1p"]] <- 1 - exp(-(-log(1 - v_unique["p.Dn1p_base"])) * rti_vector)
+v_params_all[["p.D1p"]] <- expand_p.D1p(m_calib_res[i, "p.D1p_t1"], m_calib_res[i, "p.D1p_t2"],
+                                        m_calib_res[i, "p.D1p_t3"], m_calib_res[i, "p.D1p_t4"]
+                                        )
+
+
+model_res <- runs_gc_markov(v_params_all)
+
+# descomponer
+ll_inc <- sum(dpois(x = lst_targets$incidencia$value, lambda = model_res$incidencia, log = TRUE))
+v_obs_conteos <- c(lst_targets$PropSick_estadio1$conteo, lst_targets$PropSick_estadio2$conteo, lst_targets$PropSick_estadio3$conteo, lst_targets$PropSick_estadio4$conteo)
+v_mod_prop_agg <- c(model_res$PropSick_estadio1_agg, model_res$PropSick_estadio2_agg, model_res$PropSick_estadio3_agg, model_res$PropSick_estadio4_agg)
+ll_stages <- dmultinom(x = v_obs_conteos, prob = v_mod_prop_agg, log = TRUE)
+ll_PrevA <- sum(dbinom(x = lst_targets$PrevA_combined$conteo, size = lst_targets$PrevA_combined$size, prob = model_res$PrevA_combined, log = TRUE))
+ll_PrevI <- sum(dbinom(x = lst_targets$PrevI_combined$conteo, size = lst_targets$PrevI_combined$size, prob = model_res$PrevI_combined, log = TRUE))
+ll_PrevD <- sum(dbinom(x = lst_targets$PrevD_combined$conteo, size = lst_targets$PrevD_combined$size, prob = model_res$PrevD_combined, log = TRUE))
+
+data.frame(
+  target = c("incidencia", "estadios", "PrevA", "PrevI", "PrevD"),
+  log_lik = c(ll_inc, ll_stages, ll_PrevA, ll_PrevI, ll_PrevD)
+)
+```
+
+# Parallel calibration
+
+```{r}
+#| eval: true
+#| label: paralelización cadenas - five cores
+
+## ------- Configuración paralelización ------- ##
+
+library(parallel)
+library(doParallel)
+library(foreach)
+
+# elementos calibración
+imis_B <-  2000  ## incremental sample size en cada iteracion 
+imis_K <-  400   ## numero de iteraciones de IMIS
+
+## elementos para exportar se guardan junto a las 
+## cadenas para luego usar en script de visualización
+v_export <- c(
+  "inputs_cg_MarkovModel", "lst_targets",  "v_param_names", "n_param",
+  
+  "v_alpha", "v_beta", "v_lb", "v_ub","n_target", "n_samp", "imis_B",
+  
+  "imis_K", "expand_p.D1p", "expand_p.ID", "expand_p.AI", 
+  
+  "expand_p.NnGn", "expand_p.NpGp", "logit", "clamp", "calc_log_prior", 
+  
+  "calc_prior", "calc_log_lik", "calc_likelihood", 
+  
+  "calc_log_post", "calc_post", "sample_prior",
+  
+  ## nuevo: restriccion de orden de deteccion
+  "v_detect_orden", "p_orden_detec", "log_norm_orden",
+  
+  ## nuevo: funciones para sample_prior y calc_log_lik
+  "cumple_orden_detect", "sample_prior_raw",
+  
+  ## nuevo
+  "v_D1p_order", "log_norm_D1p", "cumple_orden_D1p")
+  
+
+
+v_function_export <- c("runs_gc_markov", "competitive_risk_correction")
+
+# 4 cores (uno por cadena)
+n_cores <- 5
+cl <- parallel::makeCluster(n_cores)
+doParallel::registerDoParallel(cl)
+
+cat("Calibración paralela con", n_cores, "cadenas IMIS independientes...\n")
+
+
+## ------- Ejecución de las 4 cadenas en paralelo ------- ##
+
+t_init <- Sys.time()
+
+l_cadenas_imis <- foreach(
+  
+  i_chain   = 1:5,                                 ## 5 cadenas
+  
+  .packages = c("IMIS", "lhs", "dplyr", "purrr"),  ## paquetes necesarios
+  
+  .errorhandling = "pass",                         ## no abortar todas las cadenas si una falla
+  
+  .export   = v_export                             ## objetos a usar
+  
+  ) %dopar% {
+  
+  # cargar funciones del modelo en cada worker
+  source("GastricCancer_MarkovModel_Function.R")
+  source("COMPETITIVE_RISK_CORRECTION.R")
+  
+    # asignar funciones que usa IMIS
+  assign("prior",        calc_prior,      envir = .GlobalEnv)
+  assign("likelihood",   calc_likelihood, envir = .GlobalEnv)
+  assign("sample.prior", sample_prior,    envir = .GlobalEnv)
+  
+  # semilla única por cadena (reproducibilidad)
+  set.seed(1989 + i_chain * 1000)
+  
+  # capturar todos los mensajes (warnings de re-scaling) para no saturar la consola
+  output_capturado <- capture.output({
+    
+    fit_imis <- IMIS(B        = imis_B,   ## incremental sample size en cada iteracion de imis
+                     B.re     = n_samp,   ## tamaño muestra distirb posteriori (35000)
+                     number_k = imis_K,   ## numero iteraciones IMIS
+                     D        = 0)
+    
+  }, type = "message")
+  
+  # extraer muestras posteriores y agregar columnas de fit
+  m_calib_res <- fit_imis$resample
+  
+  m_calib_res <- cbind(m_calib_res,
+                       "Overall_fit"    = calc_log_lik(m_calib_res[, v_param_names]),
+                       "Posterior_prob" = calc_post(m_calib_res[, v_param_names]))
+  
+  # normalizar
+  m_calib_res[, "Posterior_prob"] <- m_calib_res[, "Posterior_prob"] / sum(m_calib_res[, "Posterior_prob"])
+  
+  # devolver lista con info de la cadena
+  list(
+    chain_id    = i_chain,
+    seed        = 1989 + i_chain * 1000,
+    m_calib_res = m_calib_res,
+    fit_imis    = fit_imis
+  )
+}
+
+parallel::stopCluster(cl)
+comp_time_total <- Sys.time() - t_init
+session_calib   <- sessionInfo()                 
+
+fecha_calib <- format(t_init, "%d%m%y")
+
+## guardado de cadenas
+saveRDS(l_cadenas_imis, paste0("l_cadenas_imis_", fecha_calib, ".rds"))
+
+## guardado de elementos para visualizar en RData
+save(list = c(
+   "l_cadenas_imis",            ## resultados de las 4 cadenas
+   v_export,                    ## todo lo exportado a los workers
+   v_function_export,                ## funciones del modelo (versión usada en esta calibración)
+   "v_export", "v_function_export",  ## registro de qué cosas contiene el archivo
+   "comp_time_total", 
+   "session_calib", 
+   "fecha_calib"
+   ),
+   
+     file = paste0("calibracion_imis_", fecha_calib, ".RData" ## guardado de archivo RData.
+))
+
+cat("Calibración completada en:", round(as.numeric(comp_time_total, units = "mins"), 2), "minutos\n")
+cat("Resultado guardado en: l_cadenas_imis_", fecha_calib, ".RData\n", sep = "")
+```
+
+# Ya no ejecutar de aquí para abajo.
+
+Todo lo de visualizacion va en el script Results_GastricCancer_Calib.qmd que recibe el RData de esta sesion
+
+## exploracion resultados de calibración
+
+```{r}
+#| eval: false
+#| label: load calibration rds
+l_cadenas_imis <- readRDS("l_cadenas_imis_130926.rds")
+```
+
+```{r}
+#| eval: false
+#| label: combine chains
+
+# combinar las 4 cadenas en una sola matriz posterior
+m_calib_res <- do.call(rbind, lapply(l_cadenas_imis, function(x) x$m_calib_res))
+
+# renormalizar la posterior combinada (porque cada cadena estaba normalizada por separado)
+m_calib_res[, "Posterior_prob"] <- m_calib_res[, "Posterior_prob"] / sum(m_calib_res[, "Posterior_prob"])
+
+n_total <- nrow(m_calib_res)  # = 140000
+cat("Total muestras combinadas:", n_total, "\n")
+```
+
+```{r}
+#| label: pairs plot (correlacion entre parámetros)
+#| eval: false
+
+
+gg_post_pairs_corr <- GGally::ggpairs(
+  data.frame(m_calib_res[, v_param_names]),
+  upper = list(continuous = wrap("cor", color = "black", size = 4)),
+  diag  = list(continuous = wrap("barDiag", alpha = 0.8)),
+  lower = list(continuous = wrap("points", alpha = 0.1, size = 0.3)),
+  columnLabels = v_param_names
+) +
+  theme_bw(base_size = 10) +
+  theme(axis.title.x = element_blank(),
+        axis.text.x  = element_text(size = 7, angle = 45),
+        axis.title.y = element_blank(),
+        axis.text.y  = element_blank(),
+        axis.ticks.y = element_blank(),
+        strip.background = element_rect(fill = "white", color = "white"),
+        strip.text = element_text(hjust = 0, size = 7))
+
+# print(gg_post_pairs_corr)
+ ggsave("post_pairs_130926.png", gg_post_pairs_corr, width = 24, height = 24, dpi = 150, limitsize = FALSE)
+```
+
+```{r}
+#| label: MAP, media e IC95%
+#| eval: false
+
+
+v_calib_post_mean <- colMeans(m_calib_res[, v_param_names])
+m_calib_res_95cr  <- colQuantiles(m_calib_res[, v_param_names], probs = c(0.025, 0.5, 0.975))
+v_calib_map       <- m_calib_res[which.max(m_calib_res[, "Posterior_prob"]), ]
+
+print("Media Posterior:"); print(round(v_calib_post_mean, 5))
+print("Intervalos de Credibilidad 95%:"); print(round(m_calib_res_95cr, 5))
+print("MAP:"); print(round(v_calib_map[v_param_names], 5))
+```
+
+```{r}
+#| eval: false
+#| label: view MAP, media and IC95%
+
+
+# df en formato long con las estimaciones por parámetro
+df_caterpillar <- data.frame(
+  parametro = v_param_names,
+  media     = v_calib_post_mean[v_param_names],
+  mediana   = m_calib_res_95cr[v_param_names, "50%"],
+  lb        = m_calib_res_95cr[v_param_names, "2.5%"],
+  ub        = m_calib_res_95cr[v_param_names, "97.5%"],
+  map       = v_calib_map[v_param_names]
+)
+
+gg_caterpillar <- ggplot(df_caterpillar, 
+                         aes(y = 1)) +
+  # IC 95%
+  geom_errorbar(aes(xmin = lb, 
+                    xmax = ub), 
+                height = 0.15,
+                color = "steelblue") +
+  
+  # mediana (punto principal)
+  geom_point(aes(x = mediana), 
+             color = "steelblue4", 
+             size = 3) +
+  
+  # media (rombo)
+  geom_point(aes(x = media), 
+             color = "black", 
+             shape = 18, 
+             size = 2.5) +
+  
+  # MAP (cruz roja)
+  geom_point(aes(x = map),
+             color = "red", 
+             shape = 4, 
+             size = 2.5, 
+             stroke = 1) +
+  
+  facet_wrap(~ parametro, scales = "free_x", ncol = 4) +
+  
+  labs(
+    title    = "Posteriors por parámetro (IC 95%)",
+    subtitle = "Punto azul = mediana | rombo negro = media | cruz roja = MAP",
+    x        = "Valor del parámetro",
+    y        = NULL
+  ) +
+  
+  theme_bw(base_size = 11) +
+  
+  theme(
+    axis.text.y  = element_blank(),
+    axis.ticks.y = element_blank(),
+    strip.text   = element_text(face = "bold", size = 9),
+    legend.position = "bottom"
+  )
+
+print(gg_caterpillar)
+```
+
+```{r}
+#| label: propagacion de incertidumbre
+#| eval: false
+
+# matrices de outputs
+m_out_inc_edad  <- matrix(NA, nrow = n_total, ncol = 6)    # incidencia por grupo edad
+v_out_inc_nac   <- numeric(n_total)                        # incidencia nacional
+m_out_prop_agg  <- matrix(NA, nrow = n_total, ncol = 4)    # estadios agregados
+m_out_PrevNG    <- matrix(NA, nrow = n_total, ncol = 4)    # normal-gastritis
+v_out_PrevI     <- numeric(n_total)                        # metaplasia
+v_out_PrevD     <- numeric(n_total)                        # displasia
+v_out_PrevA_hpp <- numeric(n_total)                        # atrofia hp+
+v_out_PrevA_hpn <- numeric(n_total)                        # atrofia hp-
+
+# excluir los 4 tramos (se manejan vía expand, no por copia directa)
+params_no_rti <- v_param_names[!v_param_names %in% c("p.D1p_t1","p.D1p_t2","p.D1p_t3","p.D1p_t4",
+                                                     "p.ID_t1", "p.ID_t2", "p.ID_t3", "p.ID_t4",
+                                                     "p.AI_t1", "p.AI_t2", "p.AI_t3", "p.AI_t4",
+                                                     "p.NnGn_t1", "p.NnGn_t2", "p.NnGn_t3", "p.NnGn_t4",
+                                                     "p.NpGp_t1", "p.NpGp_t2", "p.NpGp_t3", "p.NpGp_t4")]
+
+cat("Propagando incertidumbre con", n_total, "sets...\n")
+t_init_prop <- Sys.time()
+
+suppressMessages({
+  for (i in 1:n_total) {
+
+    v_params_all <- inputs_cg_MarkovModel
+    v_params_all[params_no_rti] <- m_calib_res[i, params_no_rti]
+
+    v_params_all[["p.D1p"]] <- expand_p.D1p(
+      m_calib_res[i, "p.D1p_t1"],
+      m_calib_res[i, "p.D1p_t2"],
+      m_calib_res[i, "p.D1p_t3"],
+      m_calib_res[i, "p.D1p_t4"]
+    )
+    
+    v_params_all[["p.ID"]] <- expand_p.ID(
+      m_calib_res[i, "p.ID_t1"],
+      m_calib_res[i, "p.ID_t2"],
+      m_calib_res[i, "p.ID_t3"],
+      m_calib_res[i, "p.ID_t4"]
+    )
+    
+    v_params_all[["p.AI"]] <- expand_p.AI(
+      m_calib_res[i, "p.AI_t1"],
+      m_calib_res[i, "p.AI_t2"],
+      m_calib_res[i, "p.AI_t3"],
+      m_calib_res[i, "p.AI_t4"]
+    )
+    
+      v_params_all[["p.NnGn"]] <- expand_p.NnGn(
+      m_calib_res[i, "p.NnGn_t1"],
+      m_calib_res[i, "p.NnGn_t2"],
+      m_calib_res[i, "p.NnGn_t3"],
+      m_calib_res[i, "p.NnGn_t4"]
+    )
+
+    v_params_all[["p.NpGp"]] <- expand_p.NpGp(
+      m_calib_res[i, "p.NpGp_t1"],
+      m_calib_res[i, "p.NpGp_t2"],
+      m_calib_res[i, "p.NpGp_t3"],
+      m_calib_res[i, "p.NpGp_t4"]
+    )
+
+    model_res_temp <- runs_gc_markov(v_params_all)
+
+    m_out_inc_edad[i, ] <- model_res_temp$incidencia_edad
+    v_out_inc_nac[i]    <- model_res_temp$incidencia_nacional
+    m_out_prop_agg[i, ] <- c(model_res_temp$PropSick_estadio1_agg,
+                             model_res_temp$PropSick_estadio2_agg,
+                             model_res_temp$PropSick_estadio3_agg,
+                             model_res_temp$PropSick_estadio4_agg)
+    m_out_PrevNG[i, ]   <- model_res_temp$PrevNG_combined
+    v_out_PrevI[i]      <- model_res_temp$PrevI_combined
+    v_out_PrevD[i]      <- model_res_temp$PrevD_combined
+    v_out_PrevA_hpp[i]  <- model_res_temp$PrevA_hpp
+    v_out_PrevA_hpn[i]  <- model_res_temp$PrevA_hpn
+
+    if (i %% 1000 == 0) cat("  ", i, "/", n_total, "(", round(i/n_total*100, 1), "%)\n")
+  }
+})
+
+comp_time_prop <- Sys.time() - t_init_prop
+cat("Tiempo:", round(as.numeric(comp_time_prop, units = "mins"), 2), "minutos\n")
+
+saveRDS(list(m_out_inc_edad  = m_out_inc_edad,
+             v_out_inc_nac   = v_out_inc_nac,
+             m_out_prop_agg  = m_out_prop_agg,
+             m_out_PrevNG    = m_out_PrevNG,
+             v_out_PrevI     = v_out_PrevI,
+             v_out_PrevD     = v_out_PrevD,
+             v_out_PrevA_hpp = v_out_PrevA_hpp,
+             v_out_PrevA_hpn = v_out_PrevA_hpn),
+        "outputs_propagacion_130926.rds")
+## propagación tardeo 23 min.
+```
+
+```{r}
+#| eval: false
+m_out_inc <- readRDS("outputs_propagacion_130926.rds")
+
+## enviar al entorno
+list2env(m_out_inc, envir = .GlobalEnv)
+```
+
+```{r}
+# hacer tabla de prevalencias para normal hacer promedio entre hp+ y hop- y compararlo con el targte de Bellolio.
+```
+
+```{r}
+#| eval: false
+
+## incidencia por edad
+v_inc_edad_mean  <- colMeans(m_out_inc_edad)
+m_inc_edad_95    <- colQuantiles(m_out_inc_edad, probs = c(0.025, 0.975))
+
+## incidencia nacional
+inc_nac_mean <- mean(v_out_inc_nac)
+inc_nac_95   <- quantile(v_out_inc_nac, probs = c(0.025, 0.975))
+
+## estadios
+v_prop_mean <- colMeans(m_out_prop_agg)
+m_prop_95   <- colQuantiles(m_out_prop_agg, probs = c(0.025, 0.975))
+  
+## gastritis
+v_PrevNG_mean <- colMeans(m_out_PrevNG)
+m_PrevNG_95   <- colQuantiles(m_out_PrevNG, probs = c(0.025, 0.975))
+
+## prevalencias de estadios (metaplasia, displasia, atrofia hpp, atrofia hpn)
+PrevI_mean     <- mean(v_out_PrevI); PrevI_95 <- quantile(v_out_PrevI, probs = c(0.025, 0.975))
+PrevD_mean     <- mean(v_out_PrevD); PrevD_95 <- quantile(v_out_PrevD, probs = c(0.025, 0.975))
+PrevA_hpp_mean <- mean(v_out_PrevA_hpp); PrevA_hpp_95 <- quantile(v_out_PrevA_hpp, probs = c(0.025, 0.975))
+PrevA_hpn_mean <- mean(v_out_PrevA_hpn); PrevA_hpn_95 <- quantile(v_out_PrevA_hpn, probs = c(0.025, 0.975))
+```
+
+```{r}
+#| eval: false
+
+# 1. Incidencia
+df_inc_edad <- data.frame(
+  grupo  = lst_targets$incidencia_edad$grupo,
+  target = lst_targets$incidencia_edad$value,
+  modelo = v_inc_edad_mean,
+  lb     = m_inc_edad_95[, 1],
+  ub     = m_inc_edad_95[, 2]
+)
+df_inc_edad$grupo <- factor(df_inc_edad$grupo, 
+                            levels = lst_targets$incidencia_edad$grupo)
+
+gg_inc_edad <- ggplot(df_inc_edad, 
+                      aes(x = grupo, 
+                          group = 1)) +
+  
+  geom_ribbon(aes(ymin = lb,
+                  ymax = ub), 
+              alpha = 0.3, 
+              fill = "steelblue") +
+  
+  geom_line(aes(y = modelo),
+            color = "steelblue", 
+            linewidth = 1.2) +
+  
+  geom_point(aes(y = target), 
+             color = "black", 
+             size = 3) +
+  
+  labs(title = "Incidencia de Cáncer Gástrico por grupo etario",
+       x = "Grupo etario", 
+       y = "Tasa x100.000") +
+  
+  theme_bw(base_size = 13)
+
+print(gg_inc_edad)
+
+# incidencia nacional: mejor como texto/punto único, no línea
+cat(sprintf("Incidencia nacional ASR - target: %.2f | modelo: %.2f [%.2f, %.2f]\n",
+            lst_targets$incidencia$value, inc_nac_mean, inc_nac_95[1], inc_nac_95[2]))
+```
+
+```{r}
+#| eval: false
+#| label: chequeos varios 2
+
+
+# reconstruir v_params_all con la mediana (o usá un set cualquiera de m_calib_res)
+mr <- runs_gc_markov(v_params_all)   # el que ya tengas armado
+mr
+
+# las tasas por tramo que el modelo reporta
+mr$incidencia_edad                    # 6 valores
+
+# tasa nacional
+mr$incidencia_nacional                # 1 valor
+
+# ahora reproducí el nacional "a mano" de dos formas:
+# forma A: como lo hace el código (ponderar por pop_ine_tramo)
+pop_ine_tramo <- c(6153716, 2695688, 2488314, 2222376, 1519974, 450362)
+pop_ine_total <- 19828563
+sum(mr$incidencia_edad * pop_ine_tramo) / pop_ine_total
+
+
+
+
+
+data.frame(
+  tramo  = lst_targets$incidencia_edad$grupo,
+  target = lst_targets$incidencia_edad$value,
+  modelo = c(1.807, 5.952, 7.734, 29.972, 73.504, 140.639),
+  dif    = c(1.807, 5.952, 7.734, 29.972, 73.504, 140.639) - lst_targets$incidencia_edad$value
+)
+
+
+
+target_tramos <- c(1.919683, 7.734900, 21.530247, 53.850145, 122.156054, 218.402920)
+pop_ine_tramo <- c(6153716, 2695688, 2488314, 2222376, 1519974, 450362)
+pop_ine_total <- 19828563
+
+sum(target_tramos * pop_ine_tramo) / pop_ine_total
+
+
+lst_targets$incidencia
+str(lst_targets$incidencia)
+```
+
+```{r}
+#| eval: false
+
+# 2. Estadios
+df_stages <- data.frame(
+  estadio = c("Est 1","Est 2","Est 3","Est 4"),
+  target  = c(lst_targets$PropSick_estadio1$conteo,
+              lst_targets$PropSick_estadio2$conteo,
+              lst_targets$PropSick_estadio3$conteo,
+              lst_targets$PropSick_estadio4$conteo) / 485,
+  modelo  = v_prop_mean,
+  lb      = m_prop_95[, 1],
+  ub      = m_prop_95[, 2]
+)
+
+gg_stages <- ggplot(df_stages, 
+                    aes(x = estadio)) +
+  
+  geom_errorbar(aes(ymin = lb, 
+                    ymax = ub), 
+                width = 0.2, 
+                color = "steelblue") +
+  
+  geom_point(aes(y = modelo), 
+             color = "steelblue", 
+             size = 4) +
+  
+  geom_point(aes(y = target),
+             color = "black", 
+             size = 4, 
+             shape = 17) +
+  
+  labs(title = "Proporción de Estadios Clínicos",
+       x = NULL, 
+       y = "Proporción") +
+  
+  theme_bw(base_size = 13)
+
+print(gg_stages)
+
+## deberia dar los 485
+with(lst_targets, PropSick_estadio1$conteo + PropSick_estadio2$conteo +
+                  PropSick_estadio3$conteo + PropSick_estadio4$conteo)
+```
+
+```{r}
+#| eval: false
+
+# 3. Prevalencias (4 facetas)
+tramos <- c("13-44",
+            "45-56",
+            "57-66",
+            "67-83")   # tramos Bellolio
+
+df_prevNG <- data.frame(
+  tramo  = factor(tramos, 
+                  levels = tramos),
+  target = lst_targets$PrevNG_combined$conteo / lst_targets$PrevNG_combined$size,
+  modelo = v_PrevNG_mean,
+  lb     = m_PrevNG_95[, 1],
+  ub     = m_PrevNG_95[, 2]
+)
+
+gg_prevNG <- ggplot(df_prevNG, 
+                    aes(x = tramo)) +
+  
+  geom_errorbar(aes(ymin = lb,
+                    ymax = ub), 
+                width = 0.2, 
+                color = "steelblue") +
+  
+  geom_point(aes(y = modelo),
+             color = "steelblue", 
+             size = 3) +
+  
+  geom_point(aes(y = target), 
+             color = "black", 
+             size = 3, 
+             shape = 17) +
+  
+  labs(title = "Prevalencia Normal-Gastritis (OLGA-0) por tramo", 
+       x = "Tramo etario", 
+       y = "Prevalencia") +
+  
+  theme_bw(base_size = 13)
+
+print(gg_prevNG)
+
+# 3b. Metaplasia, displasia, atrofia Hp+/Hp-: puntos únicos.
+# target en logit -> transformar a proporción con expit para comparar visualmente
+expit <- function(x) 1 / (1 + exp(-x))
+
+df_prev_punto <- data.frame(
+  
+  tipo   = c("Metaplasia", "Displasia", "Atrofia Hp+", "Atrofia Hp-"),
+  
+  target = c(expit(lst_targets$PrevI_combined$logit_pred),
+             expit(lst_targets$PrevD_combined$logit_pred),
+             expit(lst_targets$PrevA_hpp$logit_pred),
+             expit(lst_targets$PrevA_hpn$logit_pred)),
+  
+  modelo = c(PrevI_mean, 
+             PrevD_mean, 
+             PrevA_hpp_mean, 
+             PrevA_hpn_mean),
+  
+  lb     = c(PrevI_95[1], 
+             PrevD_95[1], 
+             PrevA_hpp_95[1], 
+             PrevA_hpn_95[1]),
+  
+  ub     = c(PrevI_95[2], 
+             PrevD_95[2], 
+             PrevA_hpp_95[2], 
+             PrevA_hpn_95[2])
+)
+# banda del target en proporción (IC del logit -> expit), como referencia
+df_prev_punto$target_lb <- c(
+  expit(lst_targets$PrevI_combined$logit_pred - 1.96*lst_targets$PrevI_combined$sd_logit),
+  expit(lst_targets$PrevD_combined$logit_pred - 1.96*lst_targets$PrevD_combined$sd_logit),
+  expit(lst_targets$PrevA_hpp$logit_pred      - 1.96*lst_targets$PrevA_hpp$sd_logit),
+  expit(lst_targets$PrevA_hpn$logit_pred      - 1.96*lst_targets$PrevA_hpn$sd_logit)
+)
+df_prev_punto$target_ub <- c(
+  expit(lst_targets$PrevI_combined$logit_pred + 1.96*lst_targets$PrevI_combined$sd_logit),
+  expit(lst_targets$PrevD_combined$logit_pred + 1.96*lst_targets$PrevD_combined$sd_logit),
+  expit(lst_targets$PrevA_hpp$logit_pred      + 1.96*lst_targets$PrevA_hpp$sd_logit),
+  expit(lst_targets$PrevA_hpn$logit_pred      + 1.96*lst_targets$PrevA_hpn$sd_logit)
+)
+
+gg_prev_punto <- ggplot(df_prev_punto, 
+                        aes(x = tipo)) +
+  
+  # banda del target (ancha, refleja la incertidumbre de la metarregresión)
+  geom_errorbar(aes(ymin = target_lb,
+                    ymax = target_ub), 
+                width = 0.15,
+                color = "gray50",
+                linetype = "dashed") +
+  
+  geom_point(aes(y = target), 
+             color = "black", 
+             size = 3, 
+             shape = 17) +
+  
+  # modelo con su IC de propagación
+  geom_errorbar(aes(ymin = lb, 
+                    ymax = ub), 
+                width = 0.2, 
+                color = "steelblue") +
+  
+  geom_point(aes(y = modelo), 
+             color = "steelblue", 
+             size = 3) +
+  
+  labs(title = "Prevalencias preneoplásicas (punto nacional)",
+       subtitle = "Triángulo negro = target; banda gris punteada = IC target; azul = modelo",
+       x = NULL, 
+       y = "Prevalencia") +
+  
+  theme_bw(base_size = 13) +
+  
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+print(gg_prev_punto)
+```
+
+```{r}
+#| eval: false
+
+
+## ------- Prior vs Posterior por cadena (diagnóstico de convergencia) ------- ##
+
+## 1. Prior (mismo muestreo que el bloque combinado)
+set.seed(1989)
+m_samp_prior <- sample_prior(n_total)
+
+df_prior_ch <- as.data.frame(m_samp_prior) %>%
+  mutate(Distribucion = "Prior")
+
+## 2. Posterior de cada cadena por separado (color distinto)
+df_post_ch <- purrr::imap_dfr(l_cadenas_imis, function(x, i) {
+  as.data.frame(x$m_calib_res[, v_param_names]) %>%
+    mutate(Distribucion = paste0("Cadena ", i))
+})
+
+## 3. Combinar y pasar a formato largo
+df_prior_post_ch <- bind_rows(df_prior_ch, df_post_ch) %>%
+  pivot_longer(cols = -Distribucion,
+               names_to = "Parametro",
+               values_to = "valor")
+
+## orden de factores: prior primero (dibujado abajo), cadenas encima
+df_prior_post_ch$Distribucion <- factor(
+  df_prior_post_ch$Distribucion,
+  levels = c("Prior", "Cadena 1", "Cadena 2", "Cadena 3", "Cadena 4")
+)
+
+## 4. Gráfico
+gg_prior_post_ch <- ggplot(df_prior_post_ch,
+                           aes(x = valor,
+                               fill = Distribucion,
+                               color = Distribucion)) +
+
+  geom_density(alpha = 0.25, aes(y = after_stat(scaled))) +
+
+  facet_wrap(~ Parametro, scales = "free", ncol = 4) +
+
+  scale_fill_manual(values = c(
+    "Prior"    = "gray60",
+    "Cadena 1" = "#E41A1C",
+    "Cadena 2" = "#377EB8",
+    "Cadena 3" = "#4DAF4A",
+    "Cadena 4" = "#984EA3"
+  )) +
+
+  scale_color_manual(values = c(
+    "Prior"    = "gray40",
+    "Cadena 1" = "#E41A1C",
+    "Cadena 2" = "#377EB8",
+    "Cadena 3" = "#4DAF4A",
+    "Cadena 4" = "#984EA3"
+  )) +
+
+  labs(
+    title    = "Prior vs Posterior por cadena",
+    subtitle = "Gris = prior | colores = posterior de cada cadena IMIS (convergencia si se superponen)",
+    x        = "Valor del parámetro",
+    y        = "Densidad escalada",
+    fill     = NULL, color = NULL
+  ) +
+
+  theme_bw(base_size = 11) +
+
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold", size = 9))
+
+print(gg_prior_post_ch)
+
+```
+
+```{r}
+#| eval: false
+
+
+## ------- 1. Muestrear del prior ------- ##
+
+set.seed(1989)
+m_samp_prior <- sample_prior(n_total)  # mismo n que la posterior combinada
+
+## ------- 2. Armar dataframe largo prior vs posterior ------- ##
+
+df_prior <- as.data.frame(m_samp_prior) %>%
+  mutate(Distribucion = "Prior")
+
+df_post <- as.data.frame(m_calib_res[, v_param_names]) %>%
+  mutate(Distribucion = "Posterior")
+
+df_prior_post <- bind_rows(df_prior, df_post) %>%
+  pivot_longer(cols = -Distribucion,
+               names_to = "Parametro",
+               values_to = "valor")
+
+# orden de factores (posterior encima)
+df_prior_post$Distribucion <- factor(df_prior_post$Distribucion,
+                                     levels = c("Prior", "Posterior"))
+
+## ------- 3. Gráfico ------- ##
+
+gg_prior_post <- ggplot(df_prior_post,
+                        aes(x = valor,
+                            fill = Distribucion, 
+                            color = Distribucion)) +
+  
+  geom_density(alpha = 0.4, aes(y = after_stat(scaled))) +
+  
+  facet_wrap(~ Parametro, scales = "free", ncol = 4) +
+  
+  scale_fill_manual(values  = c("Prior" = "gray60", "Posterior" = "steelblue")) +
+  
+  scale_color_manual(values = c("Prior" = "gray40", "Posterior" = "steelblue4")) +
+  
+  labs(
+    title    = "Distribuciones Prior vs Posterior por parámetro",
+    subtitle = "Posterior más estrecha que prior → parámetro informado por los datos",
+    x        = "Valor del parámetro",
+    y        = "Densidad escalada",
+    fill     = NULL, color = NULL
+  ) +
+  
+  theme_bw(base_size = 11) +
+  
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold", size = 9))
+
+print(gg_prior_post)
+```
+
+```{r}
+#| eval: false
+
+
+df_marglike <- purrr::imap_dfr(l_cadenas_imis, function(x, i) {
+  marglike <- x$fit_imis$stat[, 1]   # columna 1 = MargLike
+  data.frame(
+    cadena    = paste0("Cadena ", i),
+    iteracion = seq_along(marglike),
+    loglik    = marglike
+  )
+})
+
+gg_marglike <- ggplot(df_marglike, aes(x = iteracion, y = loglik, color = cadena)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_color_brewer(palette = "Set1") +
+  #scale_x_continuous(breaks = 1:max(df_marglike$iteracion)) +
+  labs(
+    title    = "Convergencia del algoritmo IMIS",
+    subtitle = "Log-verosimilitud marginal por iteración (estabilización → convergencia)",
+    x        = "Iteración de IMIS",
+    y        = "Log-verosimilitud marginal (MargLike)",
+    color    = "Cadena"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(legend.position = "bottom")
+
+print(gg_marglike)
+```
+
+```{r}
+#| eval: false
+
+tramos <- c(
+  "p.NnGn_t1", "p.NnGn_t2", "p.NnGn_t3", "p.NnGn_t4",
+  "p.NpGp_t1", "p.NpGp_t2", "p.NpGp_t3", "p.NpGp_t4",
+  "p.D1p_t1","p.D1p_t2","p.D1p_t3","p.D1p_t4",
+  "p.ID_t1", "p.ID_t2", "p.ID_t3", "p.ID_t4",
+  "p.AI_t1", "p.AI_t2", "p.AI_t3", "p.AI_t4")
+
+for (p in tramos) {
+  a <- v_alpha[p]; b <- v_beta[p]
+  prior_q975 <- qbeta(0.975, a, b)          # borde superior efectivo del prior
+  prior_max  <- qbeta(0.999, a, b)          # cola extrema del prior
+  post       <- m_calib_res[, p]            # posterior de ese tramo
+  post_q975  <- quantile(post, 0.975)
+  post_max   <- max(post)
+  frac_sobre <- mean(post > prior_q975)     # % de posterior más allá del borde del prior
+
+  cat(sprintf(
+    "%s | prior q97.5 = %.4f (q99.9 = %.4f) | post q97.5 = %.4f, max = %.4f | %% post > prior_q97.5 = %.1f%%\n",
+    p, prior_q975, prior_max, post_q975, post_max, 100*frac_sobre
+  ))
+}
+```
+
+```{r}
+#| eval: false
+
+
+df_max_acum <- purrr::imap_dfr(l_cadenas_imis, function(x, i) {
+  loglik <- x$m_calib_res[, "Overall_fit"]
+  data.frame(
+    cadena        = paste0("Cadena ", i),
+    muestra       = seq_along(loglik),
+    max_acumulado = cummax(loglik)
+  )
+})
+
+gg_max_acum <- ggplot(df_max_acum, aes(x = muestra, y = max_acumulado, color = cadena)) +
+  geom_line(linewidth = 1) +
+  scale_color_brewer(palette = "Set1") +
+  labs(
+    title    = "Máximo acumulado de log-verosimilitud",
+    subtitle = "Sobre las 35.000 muestras posteriores por cadena",
+    x        = "Número de muestra (1 a 35.000)",
+    y        = "Log-verosimilitud máxima acumulada",
+    color    = "Cadena"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(legend.position = "bottom")
+
+print(gg_max_acum)
+```
+
+################ Full previous model
+
+```{r}
+#| eval: false
+
+## lista de targets
+lst_targets <- list()
+
+#ARGET 1: Incidencia (Vector de 11 quinquenios) ---
+lst_targets$incidencia <- list(
+  value = as.numeric(incidence_target$casos)
+)
+
+# TARGET 2: Estadios de Cáncer (Conteos para Multinomial) ---
+# Filtramos el dataframe stages_target para obtener la frecuencia de cada estadio
+lst_targets$PropSick_estadio1 <- list(conteo = stages_target$Frecuencia[stages_target$estadio == "1clinical"])
+lst_targets$PropSick_estadio2 <- list(conteo = stages_target$Frecuencia[stages_target$estadio == "2clinical"])
+lst_targets$PropSick_estadio3 <- list(conteo = stages_target$Frecuencia[stages_target$estadio == "3clinical"])
+lst_targets$PropSick_estadio4 <- list(conteo = stages_target$Frecuencia[stages_target$estadio == "4clinical"])
+
+#TARGETS 3-10: Prevalencias Preneoplásicas (Binomial - Alarid) ---
+# vectores posiciones (ciclos 10, 30 y 50). x conteo de casos y size es el total de la muestra.
+
+## Cohorte Hp(-)
+lst_targets$PrevGn <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Gastritis
+lst_targets$PrevAn <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Atrofia
+lst_targets$PrevIn <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Metaplasia
+lst_targets$PrevDn <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Displasia
+
+## Cohorte Hp(+)
+lst_targets$PrevGp <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Gastritis
+lst_targets$PrevAp <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Atrofia
+lst_targets$PrevIp <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Metaplasia
+lst_targets$PrevDp <- list(x = c(NA, NA, NA), size = c(NA, NA, NA)) # Displasia
+
+
+# Comprobar que incidencia tiene 11 elementos
+length(lst_targets$incidencia$value) 
+
+# Comprobar que los estadios son valores enteros únicos
+print(lst_targets$PropSick_estadio1$conteo)
+```
+
+```{r}
+#| eval: false
+#| label: plot the targets
+
+
+# Gastric Cancer Incidence by five-years age group
+
+
+# Gastric Cancer Incidence by stage
+
+```
+
+```{r}
+#| eval: false 
+#| label: load inputs params Markov Model
+
+
+# Load input file
+inputs_cg_MarkoModel <- readRDS("~/Documents/GitHub/Modelo_Prgrsn_CG_FONIS/INPUTS MODEL/MarkovModel_params.rds")
+
+# Check input class
+class(inputs_cg_MarkoModel)
+```
+
+```{r}
+#| eval: false
+#| label: function model
+
+
+# - inputs : PARAMETERS to be estimated through calibration
+# - outputs: correspond to the target data
+
+# call the Markov Model function in this R session
+source("GastricCancer_MarkovModel_Function.R") 
+
+# call competitive risk correction in this R session
+source("COMPETITIVE_RISK_CORRECTION.R")
+
+# test the Markov Model function (use de the complete params)
+runs_gc_markov(inputs_cg_MarkoModel) ## FUNCIONA!!!!!!
+
+# params to calibrate
+# v_params_test <- c("", "", "", "") ## indicate params to calibrate
+# runs_gc_markov(v_params_test)      
+```
+
+```{r}
+#| eval: false
+#| label: Specify calibration parameters  
+
+
+# Specify seed (for reproducible sequence of random numbers)
+set.seed(1989)
+
+# number of random samples
+n_samp <- 30000
+
+
+# names of input parameters to be calibrated -> transition probs en others
+v_param_names <- c(
+  
+  # nombres de parámetros a calibrar // distirbución a priori
+  
+                   ## Hp(-): probabilidades de transición
+                   "p.NnGn",          # normal     -> gastritis     //  BETA
+                   "p.GnAn",          # gastritis  -> atrofia       //  BETA
+                   "p.AnIn",          # atrofia    -> metaplasia    //  BETA
+                   "p.InDn",          # metaplasia -> displasia     //  BETA
+                   "p.Dn1p",          # displasia  -> preclinico1   //  BETA
+                   
+                   ## Hp(+): probabilidades de transición
+                   "p.NpGn",          # normal     -> gastritis     //  BETA
+                   "p.GpAp",          # gastritis  -> atrofia       //  BETA
+                   "p.ApIp",          # atrofia    -> metaplasia    //  BETA
+                   "p.IpDp",          # metaplasia -> displasia     //  BETA
+                   "p.Dp1p",          # displasia  -> preclinico1   //  BETA
+                   
+                   ## Estadios cáncer: probabilidades de transición
+                   "p.1pca",          # preclinico1 -> clinico1     //  UNIF
+                   "p.1p2p",          # preclinico1 -> preclinico2  //  UNIF
+                   "p.2p2ca",         # preclinico2 -> clinico2     //  UNIF
+                   "p.2p3p",          # preclinico2 -> preclinico3  //  UNIF
+                   "p.3p3ca",         # preclinco3  -> clinico3     //  UNIF
+                   "p.3p4p",          # preclinico3 -> preclinico4  //  BETA
+                   "p.4p4ca"          # preclinico4 -> clinico4     //  UNIF
+)
+
+n_param <- length(v_param_names)             ## número de parámetros a calibrar
+
+# mean value vector
+v_mean <- unlist(inputs_cg_MarkoModel[v_param_names])
+
+# ds value vector
+v_sd <- v_mean * 0.1
+
+# Shape Beta distirbution params
+
+## shape 1
+v_alpha <- v_mean * ( (v_mean * (1 - v_mean) / v_sd^2) - 1 )
+
+## shape 2
+v_beta  <- (1 - v_mean) * ( (v_mean * (1 - v_mean) / v_sd^2) - 1 )
+```
+
+```{r}
+#| eval: false
+#| 
+# range on input search space -> rango valores los inputs de parámetros entre los cuales mantener la búsqueda.
+# transition probabilities will be considerer to come from a uniform distribution, with range in the reported literature
+
+v_lb <- c(       
+  # valores inferiores 
+  
+                   ## Hp(-): probabilidades de transición
+                   "p.NnGn"  =,               # normal      ->  gastritis
+                   "p.GnAn"  =,               # gastritis   ->  atrofia
+                   "p.AnIn"  =,               # atrofia     ->  metaplasia
+                   "P.InDn"  =,               # metaplasia  ->  displasia
+                   "p.Dn1p"  =,               # displasia   ->  preclinico1
+                   
+                   ## Hp(+): probabilidades de transición
+                   "p.NpGn"  =,               # normal      ->  gastritis
+                   "p.GpAp"  =,               # gastritis   -> atrofia
+                   "p.ApIp"  =,               # atrofia     -> metaplasia
+                   "p.IpDp"  =,               # metaplasia  -> displasia
+                   "p.Dp1p"  =,               # displasia   -> preclinico1
+                   
+                   ## Estadios cáncer: probabilidades de transición
+                   "p.1pca"  = 0.069671,               # preclinico1 -> clinico1
+                   "p.1p2p"  = 0.122932,               # preclinico1 -> preclinico2
+                   "p.2p2ca" = 0.252867,               # preclinico2 -> clinico2
+                   "p.2p3p"  = 0.122932,               # preclinico2 -> preclinico3
+                   "p.3p3ca" = 0.252867,               # preclinco3  -> clinico3
+                   "p.3p4p"  =,                        # preclinico3 -> preclinico4
+                   "p.4p4ca" = 0.339724                # preclinico4 -> clinico4
+                   ) ## lower bound
+
+
+v_ub <- c(  
+  # valores superiores
+  
+                   ## Hp(-): probabilidades de transición
+                   "p.NnGn"  =,               # normal      ->  gastritis
+                   "p.GnAn"  =,               # gastritis   ->  atrofia
+                   "p.AnIn"  =,               # atrofia     ->  metaplasia
+                   "P.InDn"  =,               # metaplasia  ->  displasia
+                   "p.Dn1p"  =,               # displasia   ->  preclinico1
+                   
+                   ## Hp(+): probabilidades de transición
+                   "p.NpGn"  =,               # normal      ->  gastritis
+                   "p.GpAp"  =,               # gastritis   -> atrofia
+                   "p.ApIp"  =,               # atrofia     -> metaplasia
+                   "p.IpDp"  =,               # metaplasia  -> displasia
+                   "p.Dp1p"  =,               # displasia   -> preclinico1
+                   
+                   ## Estadios cáncer: probabilidades de transición
+                   "p.1pca"  = 0.155649,      # preclinico1 -> clinico1
+                   "p.1p2p"  = 0.260602,      # preclinico1 -> preclinico2
+                   "p.2p2ca" = 0.4992,        # preclinico2 -> clinico2
+                   "p.2p3p"  = 0.260602,      # preclinico2 -> preclinico3
+                   "p.3p3ca" = 0.4992,        # preclinco3  -> clinico3
+                   "p.3p4p"  =,               # preclinico3 -> preclinico4
+                   "p.4p4ca" = 0.997823       # preclinico4 -> clinico4
+                   
+                    ) ## upper bound
+```
+
+```{r}
+# calibration targets
+v_target_names <- c(
+  # Targets
+                    ## Cancer targets
+                    "incidencia",                 ## RPC con código C-16, por tramo etario
+                    "PropSick_estadio1",          ## RHC con estadios registrados
+                    "PropSick_estadio2",
+                    "PropSick_estadio3",
+                    "PropSick_estadio4",
+                    ## Pre-cancer targets Hp(-). 1:3  representa la prevalencia en 3 tramos etarios
+                    "PrevGn",
+                    "PrevAn",
+                    "PrevIn",
+                    "PrevDn",
+                    
+                    ## Pre-cancer targets Hp(+). 1:3  representa la prevalencia en 3 tramos etarios
+                    "PrevGp",
+                    "PrevAp",
+                    "PrevIp",
+                    "PrevDp"
+                    )    ## nombre de targets de calibración 
+
+
+n_target <- length(v_target_names)                ## número de targets de calibración
+```
+
+```{r}
+#| eval: false
+#| label: Sampling from prior dsitribution. Calibration function p1 - IMIS
+
+
+### Calibration Functions
+
+# Write function to sample from prior
+sample_prior <- function(n_samp){
+  
+  m_lhs_unit   <- randomLHS(n = n_samp,        ## matriz using latin hypercube sampling
+                            k = n_param)
+  
+  m_param_samp <- matrix(nrow = n_samp,        ## create an empty matrix for final results
+                         ncol = n_param)
+  
+  colnames(m_param_samp) <- v_param_names      ## asign names to columns to the empty matrix
+  
+  for (i in 1:n_param) {                       ## iteration loop for each one of the n_param
+    
+    
+    # prior using beta (or other) distributions
+     m_param_samp[, i] <- qbeta(m_lhs_unit[,i],
+                                shape1 = v_alpha[i],
+                                shape2 = v_beta[i])
+  }
+  return(m_param_samp) ## end of the function and return the fill empty mtrix m_param_samp
+}
+
+# view resulting parameter set samples
+pairs.panels(sample_prior(1000))
+```
+
+```{r}
+#| label: Prior distribution. Calibration function p2 - IMIS
+#| eval: false
+
+
+###  PRIOR  ### 
+# Write functions to evaluate log-prior and prior
+
+# function that calculates the log-prior
+calc_log_prior <- function(v_params){
+  
+  if (is.null(dim(v_params))) {             # If vector, change to matrix
+    v_params <- t(v_params)                 # matrix transformation
+  }
+  
+  n_samp <- nrow(v_params)                  # param set in the matrix
+  colnames(v_params) <- v_param_names       # columns names
+  lprior <- rep(0, n_samp)                  # vector full of 0, one for each sample to evaluate
+  
+  for (i in 1:n_param) {                    # loop function
+
+    # prior using beta distributions
+     lprior <- lprior + dbeta(v_params[, i],
+                              shape1 = v_alpha[i],
+                              shape2 = v_beta[i], 
+                              log = T)
+  }
+  return(lprior)
+}
+
+calc_log_prior(v_params = sample_prior(10))
+
+# function that calculates the (non-log) prior, from the prior execute previously
+calc_prior <- function(v_params) { 
+  exp(calc_log_prior(v_params)) 
+}
+
+calc_prior(v_params = sample_prior(10))   ## prior calculated for 10 sample priors
+
+## hasta aquí funciona bien.
+```
+
+```{r}
+#| eval: false
+#| label: Likelihood function. Calibration function p3 - IMIS
+
+###  LIKELIHOOD  ###
+# A list to index each target (indicate in wich cycles to evaluate model result to compare with real data)
+l_index <- list(
+                
+                incidencia = 1:11, 
+                
+                "PropSick_estadio1" = 1:100,
+                "PropSick_estadio2" = 1:100, 
+                "PropSick_estadio3" = 1:100,
+                "PropSick_estadio4" = 1:100,
+                
+                 ## Pre-cancer targets Hp(-). 1:3  representa la prevalencia en 3 tramos etarios
+                "PrevGn" = 1:3,
+                "PrevAn" = 1:3,
+                "PrevIn" = 1:3,
+                "PrevDn" = 1:3,
+                    
+                ## Pre-cancer targets Hp(+). 1:3  representa la prevalencia en 3 tramos etarios
+                "PrevGp" = 1:3,
+                "PrevAp" = 1:3,
+                "PrevIp" = 1:3,
+                "PrevDp" = 1:3,
+                )
+# Write functions to evaluate log-likelihood and likelihood
+
+# function to calculate the log-likelihood
+calc_log_lik <- function(v_params){
+  
+  # par_vector: a vector (or matrix) of model parameters 
+  if (is.null(dim(v_params))) { # If vector, change to matrix
+    v_params <- t(v_params) 
+  }
+  
+  n_samp <- nrow(v_params)           # param set to evaluate
+  
+  v_llik <- matrix(0,                # matrix full of 0
+                   nrow = n_samp,    # each row is a param set
+                   ncol = n_target)  # each column is a specific target
+  
+  llik_overall <- numeric(n_samp)    # empty vector to save result from each para set 
+  
+  
+  for (j in 1:n_samp) {       # j=1; loop function
+    jj <- tryCatch( {         # tryCatch() -> function for to catch erros and warnings running an R code
+                              # with this, if a param set make the model colapse, not the entire function stops
+      
+      ###   Run model for parametr set "v_params" 
+      model_res <- runs_gc_markov(v_params[j, ])
+      
+
+###  Calculate log-likelihood of model outputs to targets  ###
+      
+      
+# TARGET 1: Incidencia ("incidencia") -> dsitrib beta
+      v_llik[j, 1] <- sum(dpois(x      = lst_targets$incidencia$value[l_index$incidencia],  
+                                lambda = model_res$incidencia[l_index$incidencia],     
+                                log    = T))                                  
+      
+# TARGET 2: Proporción Estadios -> distirb multinomial
+        v_obs_conteos <- c(
+          lst_targets$PropSick_estadio1$conteo, 
+          lst_targets$PropSick_estadio2$conteo,
+          lst_targets$PropSick_estadio3$conteo,
+          lst_targets$PropSick_estadio4$conteo
+        )
+        
+      # 3. Variable acumuladora para el Log-Likelihood
+      llik_estadios <- 0
+      
+      # 4. Ciclo a ciclo 
+      for(t in 1:100) {
+        
+        # Extraemos las proporciones del modelo en cada ciclo t
+        v_mod_prop <- c(
+          model_res$PropSick_estadio1[t],
+          model_res$PropSick_estadio2[t],
+          model_res$PropSick_estadio3[t],
+          model_res$PropSick_estadio4[t]
+        )
+        
+        # Eval si el modelo ya tiene pacientes con cáncer
+        if(sum(v_mod_prop) > 0) {
+          
+          # Normalización para que todo sume 1
+          v_mod_prob_norm <- v_mod_prop / sum(v_mod_prop)
+          
+          # Probabilidad multinomial de este ciclo y la sumamos al acumulador
+          llik_estadios <- llik_estadios + dmultinom(x    = v_obs_conteos, 
+                                                     prob = v_mod_prob_norm, 
+                                                     log  = TRUE)
+        }
+      }
+      
+      # 5. Guardamos el gran total en tu matriz de verosimilitud (usando solo 1 columna)
+      v_llik[j, 2] <- llik_estadios
+      
+      
+## TARGETS HP+
+            
+## TARGET 3: PrevGn
+      v_llik[j, 3] <- sum(dbinom(x    = lst_targets$PrevGn$x, 
+                                 size = lst_targets$PrevGn$size,
+                                 prob = model_res$PrevGn[l_index$PrevGn], 
+                                 log  = TRUE))
+      
+## TARGET 4: PrevAn
+      v_llik[j, 4] <- sum(dbinom(x    = lst_targets$PrevAn$x, 
+                                 size = lst_targets$PrevAn$size,
+                                 prob = model_res$PrevAn[l_index$PrevAn], 
+                                 log  = TRUE))
+      
+## TARGET 5: PrevIn
+      v_llik[j, 5] <- sum(dbinom(x    = lst_targets$PrevIn$x, 
+                                 size = lst_targets$PrevIn$size,
+                                 prob = model_res$PrevIn[l_index$PrevIn], 
+                                 log  = TRUE))
+      
+## TARGET 6: PrevDn
+      v_llik[j, 6] <- sum(dbinom(x    = lst_targets$PrevDn$x, 
+                                 size = lst_targets$PrevDn$size,
+                                 prob = model_res$PrevDn[l_index$PrevDn], 
+                                 log  = TRUE))
+      
+## TARGETS HP+
+      
+## TARGET 7: PrevGp
+      v_llik[j, 7] <- sum(dbinom(x    = lst_targets$PrevGp$x, 
+                                 size = lst_targets$PrevGp$size,
+                                 prob = model_res$PrevGp[l_index$PrevGp], 
+                                 log  = TRUE))
+      
+## TARGET 8: PrevAp
+      v_llik[j, 8] <- sum(dbinom(x    = lst_targets$PrevAp$x, 
+                                 size = lst_targets$PrevAp$size,
+                                 prob = model_res$PrevAp[l_index$PrevAp], 
+                                 log  = TRUE))
+      
+## TARGET 9: PrevIp
+      v_llik[j, 9] <- sum(dbinom(x    = lst_targets$PrevIp$x, 
+                                 size = lst_targets$PrevIp$size,
+                                 prob = model_res$PrevIp[l_index$PrevIp], 
+                                 log  = TRUE))
+      
+## TARGET 10: PrevDp
+      v_llik[j, 10] <- sum(dbinom(x    = lst_targets$PrevDp$x, 
+                                  size = lst_targets$PrevDp$size,
+                                  prob = model_res$PrevDp[l_index$PrevDp], 
+                                  log  = TRUE))
+      
+      
+      # OVERALL 
+      llik_overall[j] <- sum(v_llik[j, ])       # sum values for targets to obtain log likelihood total for the j sample
+      
+    }, error = function(e) NA) # ande of tryCatch function -> give an NA value if some error occurs
+    
+    if (is.na(jj)) { llik_overall <- -Inf }     # if tryCatch gives an NA value, assgin -inf -> prob = 0
+  } # End loop over sampled parameter sets
+  
+  # return LLIK
+  return(llik_overall)                          # return final loglikelihood for the j sample
+}
+
+calc_log_lik(v_params = sample_prior(10))
+
+
+# function to calculate the (non-log) likelihood
+calc_likelihood <- function(v_params){ 
+  exp(calc_log_lik(v_params)) 
+}
+
+calc_likelihood(v_params = sample_prior(10))
+```
+
+```{r}
+#| eval: false
+#| label: Posterior distribution. calibration function p4 - IMIS
+
+
+###  POSTERIOR  ###
+# Write functions to evaluate log-posterior and posterior
+
+# function that calculates the log-posterior
+calc_log_post <- function(v_params) { 
+  lpost <- calc_log_prior(v_params) + calc_log_lik(v_params)
+  return(lpost) 
+}
+calc_log_post(v_params = v_params_test)
+calc_log_post(v_params = sample_prior(10))
+
+
+# function that calculates the (non-log) posterior
+calc_post <- function(v_params) { 
+  exp(calc_log_post(v_params)) 
+}
+
+calc_post(v_params = sample_prior(10))
+
+```
+
+```{r}
+#| eval: false
+#| label: calibrate
+
+## revisar parámetros para calibrar, el B.re 
+
+# record start time of calibration
+t_init <- Sys.time()
+
+###  Bayesian calibration using IMIS  ###
+# define three functions needed by IMIS: prior(x), likelihood(x), sample.prior(n)
+prior <- calc_prior
+likelihood <- calc_likelihood
+sample.prior <- sample_prior
+
+# run IMIS
+fit_imis <- IMIS(B = 1000, # the incremental sample size at each iteration of IMIS
+                 B.re = n_samp, # the desired posterior sample size
+                 number_k = 10, # the maximum number of iterations in IMIS
+                 D = 0) 
+
+# obtain draws from posterior
+m_calib_res <- fit_imis$resample
+
+# Calculate log-likelihood (overall fit) and posterior probability of each sample
+m_calib_res <- cbind(m_calib_res, 
+                      "Overall_fit" = calc_log_lik(m_calib_res[, v_param_names]),
+                      "Posterior_prob" = calc_post(m_calib_res[, v_param_names]))
+
+# normalize posterior probability
+m_calib_res[,"Posterior_prob"] <- m_calib_res[,"Posterior_prob"]/sum(m_calib_res[, "Posterior_prob"])
+
+# Calculate computation time
+comp_time <- Sys.time() - t_init
+
+```
+
+```{r}
+#| label: results exploration
+#| eval: false
+
+# 1. Plot the draws from the posterior (3D Plot)
+# plot 3 frist params from vector.
+v_post_color <- scales::rescale(m_calib_res[,"Posterior_prob"])
+s3d <- scatterplot3d(x = m_calib_res[, 1],
+                     y = m_calib_res[, 2],
+                     z = m_calib_res[, 3],
+                     color = scales::alpha("black", v_post_color),
+                     xlim = c(v_lb[1], v_ub[1]), 
+                     ylim = c(v_lb[2], v_ub[2]), 
+                     zlim = c(v_lb[3], v_ub[3]),
+                     xlab = v_param_names[1], 
+                     ylab = v_param_names[2], 
+                     zlab = v_param_names[3])
+
+# add center of Gaussian components
+s3d$points3d(fit_imis$center, col = "red", pch = 8)
+
+# 2. Fancier pairwise plot (Correlación de TODOS tus parámetros) ----
+gg_post_pairs_corr <- GGally::ggpairs(data.frame(m_calib_res[, v_param_names]),
+                                    upper = list(continuous = wrap("cor", color = "black", size = 5)),
+                                    diag = list(continuous = wrap("barDiag", alpha = 0.8)),
+                                    lower = list(continuous = wrap("points", alpha = 0.3, size = 0.7)),
+                                    columnLabels = v_param_names
+) +
+  theme_bw(base_size = 18) +
+  theme(axis.title.x = element_blank(), axis.text.x  = element_text(size = 14),
+        axis.title.y = element_blank(), axis.text.y  = element_blank(),
+        axis.ticks.y = element_blank(),
+        strip.background = element_rect(fill = "white", color = "white"),
+        strip.text = element_text(hjust = 0))
+
+print(gg_post_pairs_corr)
+
+# 3. Compute posterior mean, median, 95% CI and MAP ----
+v_calib_post_mean <- colMeans(m_calib_res[, v_param_names])
+m_calib_res_95cr  <- colQuantiles(m_calib_res[, v_param_names], probs = c(0.025, 0.5, 0.975))
+v_calib_map       <- m_calib_res[which.max(m_calib_res[, "Posterior_prob"]), ]
+
+print("Media Posterior:"); print(v_calib_post_mean)
+print("Intervalos de Credibilidad 95%:"); print(m_calib_res_95cr)
+
+# 4. Propagate calibrated parameter uncertainty  ----
+## Compute IMIS posterior predicted outputs (TUS 5 MATRICES) ----
+m_out_inc   <- matrix(NA, nrow = n_samp, ncol = length(lst_targets$Inc$value))  
+m_out_prop1 <- matrix(NA, nrow = n_samp, ncol = length(lst_targets$PropSick_estadio1$value))  
+m_out_prop2 <- matrix(NA, nrow = n_samp, ncol = length(lst_targets$PropSick_estadio2$value))  
+m_out_prop3 <- matrix(NA, nrow = n_samp, ncol = length(lst_targets$PropSick_estadio3$value))  
+m_out_prop4 <- matrix(NA, nrow = n_samp, ncol = length(lst_targets$PropSick_estadio4$value))  
+
+### Run model for each posterior parameter set ----
+for (i in 1:n_samp) { 
+  # Ejecuta el modelo con los parámetros de la fila i
+  model_res_temp <- runs_gc_markov(m_calib_res[i, v_param_names])
+  
+  # Guarda los resultados en tus 5 matrices
+  m_out_inc[i, ]   <- model_res_temp$incidencia
+  m_out_prop1[i, ] <- model_res_temp$PropSick_estadio1
+  m_out_prop2[i, ] <- model_res_temp$PropSick_estadio2
+  m_out_prop3[i, ] <- model_res_temp$PropSick_estadio3
+  m_out_prop4[i, ] <- model_res_temp$PropSick_estadio4
+  
+  # Barra de progreso
+  if (i/100 == round(i/100,0)) { 
+    cat('\r', paste(i/n_samp*100, "% done", sep = ""))
+  }
+}
+
+## Posterior-predicted mean ----
+v_out_inc_post_mean   <- colMeans(m_out_inc)
+v_out_prop1_post_mean <- colMeans(m_out_prop1)
+v_out_prop2_post_mean <- colMeans(m_out_prop2)
+v_out_prop3_post_mean <- colMeans(m_out_prop3)
+v_out_prop4_post_mean <- colMeans(m_out_prop4)
+
+## Posterior-predicted 95% credible interval ----
+m_out_inc_95cri   <- colQuantiles(m_out_inc, probs = c(0.025, 0.975))
+m_out_prop1_95cri <- colQuantiles(m_out_prop1, probs = c(0.025, 0.975))
+m_out_prop2_95cri <- colQuantiles(m_out_prop2, probs = c(0.025, 0.975))
+m_out_prop3_95cri <- colQuantiles(m_out_prop3, probs = c(0.025, 0.975))
+m_out_prop4_95cri <- colQuantiles(m_out_prop4, probs = c(0.025, 0.975))
+
+# 5. DFs to plot
+df_out_post <- data.frame(Type = "Model output",
+                          dplyr::bind_rows(
+                            bind_cols(Outcome = "Incidencia", time = lst_targets$Inc$time, value = v_out_inc_post_mean, lb = m_out_inc_95cri[, 1], ub = m_out_inc_95cri[, 2]),
+                            bind_cols(Outcome = "Estadio 1",  time = lst_targets$PropSick_estadio1$time, value = v_out_prop1_post_mean, lb = m_out_prop1_95cri[, 1], ub = m_out_prop1_95cri[, 2]),
+                            bind_cols(Outcome = "Estadio 2",  time = lst_targets$PropSick_estadio2$time, value = v_out_prop2_post_mean, lb = m_out_prop2_95cri[, 1], ub = m_out_prop2_95cri[, 2]),
+                            bind_cols(Outcome = "Estadio 3",  time = lst_targets$PropSick_estadio3$time, value = v_out_prop3_post_mean, lb = m_out_prop3_95cri[, 1], ub = m_out_prop3_95cri[, 2]),
+                            bind_cols(Outcome = "Estadio 4",  time = lst_targets$PropSick_estadio4$time, value = v_out_prop4_post_mean, lb = m_out_prop4_95cri[, 1], ub = m_out_prop4_95cri[, 2])
+                          ))
+
+df_targets <- data.frame(dplyr::bind_rows(
+                            cbind(Type = "Target", Outcome = "Incidencia", lst_targets$Inc),
+                            cbind(Type = "Target", Outcome = "Estadio 1",  lst_targets$PropSick_estadio1),
+                            cbind(Type = "Target", Outcome = "Estadio 2",  lst_targets$PropSick_estadio2),
+                            cbind(Type = "Target", Outcome = "Estadio 3",  lst_targets$PropSick_estadio3),
+                            cbind(Type = "Target", Outcome = "Estadio 4",  lst_targets$PropSick_estadio4)
+                          ))
+
+# level order
+niveles_grafico <- c("Incidencia", "Estadio 1", "Estadio 2", "Estadio 3", "Estadio 4")
+df_out_post$Outcome <- factor(df_out_post$Outcome, levels = niveles_grafico)
+df_targets$Outcome  <- factor(df_targets$Outcome,  levels = niveles_grafico)
+
+# 6. Final plot: targets vs. model-predicted output ----
+gg_calib_fit <- ggplot(df_targets, aes(x = time, y = value, ymin = lb, ymax = ub)) +
+  geom_errorbar() +
+  geom_line(data = df_out_post, aes(x = time, y = value), col = "blue") +
+  geom_ribbon(data = df_out_post, aes(ymin = lb, ymax = ub), alpha = 0.4, fill = "blue") +
+  facet_wrap(~ Outcome, scales = "free") +
+  scale_x_continuous("Time/Age") +
+  scale_y_continuous("Valor (Tasa o Proporción)") +
+  theme_bw(base_size = 16)
+
+print(gg_calib_fit)
+
+```
